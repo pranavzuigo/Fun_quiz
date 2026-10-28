@@ -1,0 +1,8 @@
+﻿{
+  "name": "friend-quiz-launcher",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "npm --prefix ./quiz-server start"
+  }
+}

@@ -1,0 +1,625 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Admin panel</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/style.css">
+<style>
+.savebar{position:sticky;top:0;background:#fff;z-index:10;padding:10px 0;margin-bottom:6px;border-bottom:1px solid var(--line)}
+.dirty{color:var(--crimson);font-size:12px;font-weight:600}
+.qad-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:#fafafc}
+.qad-thumb{width:36px;height:36px;display:flex;align-items:center;justify-content:center;border-radius:4px;overflow:hidden;flex-shrink:0;background:#eef}
+.drop-active{border-color:var(--crimson)!important;background:#fff5f7!important}
+</style>
+</head>
+<body>
+<div class="admin">
+  <div class="top"><h1>Admin panel</h1>
+    <div class="flex"><a class="btn" href="/" style="text-decoration:none;color:inherit">← View quiz</a><button class="btn" id="logout">Log out</button></div>
+  </div>
+  <div class="savebar flex sp">
+    <span class="dirty" id="dirty"></span>
+    <button class="btn pri" id="saveAll">Save changes</button>
+  </div>
+  <div class="tabs">
+    <button data-t="tQ" class="on">Questions</button>
+    <button data-t="tS">Quiz settings</button>
+    <button data-t="tA">Ads</button>
+    <button data-t="tB">Friendboard</button>
+    <button data-t="tP">Account</button>
+  </div>
+
+  <div id="tQ" class="tab">
+    <div class="card flex sp">
+      <div><b id="qc"></b> <span class="mut">(max 20)</span><div class="mut">Use <code>{name}</code> in a question to insert the quiz owner's name.</div></div>
+      <button class="btn pri" id="addQ">+ Add question</button>
+    </div>
+    <div id="qList"></div>
+  </div>
+
+  <div id="tS" class="tab hidden">
+    <div class="card">
+      <label>Quiz owner name (the person players are guessing)</label>
+      <input type="text" id="sOwner">
+      <label>Number of questions shown to players (1 to 20, not above questions created)</label>
+      <input type="number" id="sNum" min="1" max="20">
+    </div>
+  </div>
+
+  <div id="tA" class="tab hidden">
+    <div class="card">
+      <b>Advertisement slots & placement</b>
+      <p class="mut">Choose what shows in the top and bottom banner slots. "Rotate" cycles through all library ads for each visitor. Click "Save changes" after making changes.</p>
+      <label style="display:flex;gap:6px;align-items:center;margin-bottom:12px"><input type="checkbox" id="adsOn"> Show ads to players</label>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px">
+        <div>
+          <label>Top banner slot</label>
+          <select id="slotTop" style="width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:8px;font:inherit"></select>
+        </div>
+        <div>
+          <label>Bottom banner slot</label>
+          <select id="slotBottom" style="width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:8px;font:inherit"></select>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" id="qAdsCard">
+      <div class="flex sp" style="margin-bottom:8px">
+        <div>
+          <b>Ads per question</b>
+          <div class="mut">Assign a specific ad to each question, or choose "No ad" / "Rotate" / "Default".</div>
+        </div>
+        <div class="flex" style="gap:6px">
+          <select id="bulkQAdSelect" style="padding:6px 8px;border:1px solid var(--line);border-radius:6px;font:inherit;font-size:12px"></select>
+          <button class="btn" id="bulkApplyBtn">Apply to all</button>
+          <button class="btn" id="bulkClearBtn">Clear all (default)</button>
+        </div>
+      </div>
+      <div id="qAdsList" style="margin-top:10px;display:flex;flex-direction:column;gap:8px"></div>
+    </div>
+
+    <div class="card">
+      <div class="flex sp" style="margin-bottom:6px">
+        <b>Ad library (<span id="adLibCount">0</span>/30)</b>
+        <span class="fb"><button class="btn pri" id="uploadBtn">+ Upload ads</button><input type="file" id="adFileInput" accept="image/*,video/*" multiple></span>
+      </div>
+      <p class="mut">Upload images (screenshots, PNG, JPG, WEBP, GIF, BMP, AVIF auto-optimized) & videos (MP4, WEBM, MOV, M4V, OGG up to 25 MB). Uploads and deletes apply immediately.</p>
+      
+      <div id="adDropZone" style="border:2px dashed var(--line);border-radius:10px;padding:16px;text-align:center;background:var(--soft);margin-top:12px;cursor:pointer">
+        <div style="font-size:13px;font-weight:600">Drag & drop images or videos here, paste screenshots (Ctrl+V), or click "+ Upload ads"</div>
+        <div class="mut" style="font-size:11px;margin-top:4px">Screenshots are auto-compressed &bull; Videos play muted without sound</div>
+      </div>
+
+      <div id="uploadProgress" class="hidden" style="margin:12px 0">
+        <div style="background:#e4e4ee;border-radius:4px;overflow:hidden;height:8px">
+          <div id="uploadProgressBar" style="height:100%;width:0%;background:var(--crimson);transition:width .15s"></div>
+        </div>
+        <div class="flex sp" style="margin-top:4px;font-size:11px;color:var(--mute)">
+          <span id="uploadStatusText">Uploading...</span>
+          <span id="uploadPercentText">0%</span>
+        </div>
+      </div>
+
+      <div class="adg" id="adGrid" style="margin-top:14px"></div>
+    </div>
+  </div>
+
+  <div id="tB" class="tab hidden">
+    <div class="card">
+      <div class="flex sp"><b>Friendboard entries</b><button class="btn del" id="clrBoard">Clear all</button></div>
+      <div id="adminBoard"></div>
+    </div>
+  </div>
+
+  <div id="tP" class="tab hidden">
+    <div class="card"><b>Signed in as <span id="meUser"></span></b><div class="mut">Registered email: <span id="meMail"></span></div></div>
+    <div class="card" style="max-width:420px">
+      <b>Change password</b>
+      <label>Current password</label><input type="password" id="curPw" autocomplete="current-password">
+      <label>New password (at least 10 characters)</label><input type="password" id="newPw" autocomplete="new-password">
+      <div style="margin-top:12px"><button class="btn pri" id="chPw">Change password</button></div>
+    </div>
+    <div class="card" style="max-width:420px">
+      <b>Change email</b>
+      <p class="mut">We first ask your CURRENT email to approve, then your NEW email to confirm. Nothing changes until both are done.</p>
+      <label>Your password</label><input type="password" id="emPw" autocomplete="current-password">
+      <label>New email</label><input type="text" id="newEm">
+      <div style="margin-top:12px"><button class="btn pri" id="chEm">Send approval link</button></div>
+      <p class="mut">Lost access to your current email? Contact your support team (see docs/ADMIN-ACCESS.md).</p>
+    </div>
+  </div>
+
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const MAXQ = 20, MINO = 2, MAXO = 8;
+const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const toast = m => { const t = $('#toast'); t.textContent = m; t.classList.add('show'); setTimeout(() => t.classList.remove('show'), 2200); };
+let CSRF = '';
+async function api(url, method = 'GET', body) {
+  const h = {}; if (body) h['Content-Type'] = 'application/json'; if (method !== 'GET') h['X-CSRF-Token'] = CSRF;
+  const r = await fetch(url, { method, headers: h, body: body ? JSON.stringify(body) : undefined });
+  if (r.status === 401) { location.href = '/admin/login'; throw new Error('Please log in again'); }
+  const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || 'Request failed'); return j;
+}
+function readImg(f, max = 700) {
+  return new Promise(res => { const fr = new FileReader(); fr.onload = () => { const im = new Image(); im.onload = () => {
+    const k = Math.min(1, max / Math.max(im.width, im.height)), c = document.createElement('canvas');
+    c.width = im.width * k; c.height = im.height * k; c.getContext('2d').drawImage(im, 0, 0, c.width, c.height);
+    res(c.toDataURL('image/jpeg', .82)); }; im.src = fr.result; }; fr.readAsDataURL(f); });
+}
+const rid = () => Math.random().toString(16).slice(2, 12);
+
+let D = null, dirty = false;
+const mark = () => { dirty = true; $('#dirty').textContent = 'Unsaved changes'; };
+window.addEventListener('beforeunload', e => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
+
+async function load() { D = await api('/api/admin/data'); if (!Array.isArray(D.adLib)) D.adLib = []; if (!D.adSlots) D.adSlots = { top: '', bottom: '' }; renderAll(); }
+function renderAll() { renderQs(); renderS(); renderAds(); renderQAds(); renderBoard(); }
+
+$$('.tabs button').forEach(b => b.onclick = () => {
+  $$('.tabs button').forEach(x => x.classList.toggle('on', x === b));
+  $$('.tab').forEach(t => t.classList.toggle('hidden', t.id !== b.dataset.t));
+});
+
+/* questions */
+function renderQs() {
+  $('#qc').textContent = `${D.questions.length} question${D.questions.length !== 1 ? 's' : ''}`;
+  $('#addQ').disabled = D.questions.length >= MAXQ;
+  $('#qList').innerHTML = D.questions.map((q, qi) => `
+  <div class="card" data-q="${qi}">
+    <div class="flex sp"><b>Question ${qi + 1}</b><div class="flex">
+      <button class="btn" data-a="up" ${qi ? '' : 'disabled'}>↑</button><button class="btn" data-a="down" ${qi < D.questions.length - 1 ? '' : 'disabled'}>↓</button><button class="btn del" data-a="dq">Delete</button></div></div>
+    <label>Question text</label>
+    <textarea rows="2" data-a="qt">${esc(q.text)}</textarea>
+    <div class="oe">${q.img ? `<img class="th" src="${q.img}">` : ''}
+      <span class="fb"><button class="btn">${q.img ? 'Change' : 'Add'} header image</button><input type="file" accept="image/*" data-a="qi"></span>
+      ${q.img ? '<button class="btn del" data-a="qid">Remove</button>' : ''}</div>
+    <label>Options (tick the correct answer, ${MINO} to ${MAXO} options)</label>
+    ${q.opts.map((o, oi) => `<div class="oe" data-o="${oi}">
+      <input type="radio" name="c${qi}" data-a="cr" ${q.correct === oi ? 'checked' : ''}>
+      <input type="text" data-a="ot" value="${esc(o.t)}" placeholder="Option text">
+      ${o.img ? `<img class="th" src="${o.img}">` : ''}
+      <span class="fb"><button class="btn">${o.img ? 'Change' : 'Add'} image</button><input type="file" accept="image/*" data-a="oi"></span>
+      ${o.img ? '<button class="btn del" data-a="oid">×</button>' : ''}
+      <button class="btn del" data-a="do" ${q.opts.length <= MINO ? 'disabled' : ''}>Remove</button></div>`).join('')}
+    <div style="margin-top:10px"><button class="btn" data-a="ao" ${q.opts.length >= MAXO ? 'disabled' : ''}>+ Add option</button></div>
+    <label style="margin-top:12px">Ad on this question</label>
+    <select data-a="qa" style="width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:8px;font:inherit">
+      <option value="" ${!q.adId ? 'selected' : ''}>Default top banner</option>
+      <option value="none" ${q.adId === 'none' ? 'selected' : ''}>No ad</option>
+      <option value="rotate" ${q.adId === 'rotate' ? 'selected' : ''}>Rotate through all ads</option>
+      ${(D.adLib || []).map(a => `<option value="${a.id}" ${q.adId === a.id ? 'selected' : ''}>${esc(a.name || 'Ad')} (${a.type})</option>`).join('')}
+    </select>
+  </div>`).join('');
+}
+$('#addQ').onclick = () => {
+  if (D.questions.length >= MAXQ) return toast('Maximum 20 questions');
+  D.questions.push({ id: rid(), text: 'New question about {name}', img: '', correct: 0, opts: [{ t: 'Option 1', img: '' }, { t: 'Option 2', img: '' }], adId: '' });
+  mark(); renderQs(); renderQAds(); renderS();
+};
+const ql = $('#qList');
+const ctx = e => { const c = e.target.closest('[data-q]'); if (!c) return null; const o = e.target.closest('[data-o]'); return { qi: +c.dataset.q, q: D.questions[+c.dataset.q], oi: o ? +o.dataset.o : -1 }; };
+ql.addEventListener('input', e => { const c = ctx(e); if (!c) return; const a = e.target.dataset.a;
+  if (a === 'qt') { c.q.text = e.target.value; mark(); } if (a === 'ot') { c.q.opts[c.oi].t = e.target.value; mark(); } });
+ql.addEventListener('change', async e => { const c = ctx(e); if (!c) return; const a = e.target.dataset.a, f = e.target.files && e.target.files[0];
+  if (a === 'cr') { c.q.correct = c.oi; mark(); }
+  if (a === 'qa') { c.q.adId = e.target.value; mark(); renderQAds(); }
+  if (a === 'qi' && f) { c.q.img = await readImg(f, 900); mark(); renderQs(); }
+  if (a === 'oi' && f) { c.q.opts[c.oi].img = await readImg(f, 400); mark(); renderQs(); } });
+ql.addEventListener('click', e => { const b = e.target.closest('button[data-a]'); if (!b) return; const c = ctx(e), a = b.dataset.a;
+  if (a === 'up' || a === 'down') { const j = a === 'up' ? c.qi - 1 : c.qi + 1;[D.questions[c.qi], D.questions[j]] = [D.questions[j], D.questions[c.qi]]; }
+  else if (a === 'dq') { if (D.questions.length <= 1) return toast('Keep at least one question'); if (!confirm('Delete this question?')) return; D.questions.splice(c.qi, 1); }
+  else if (a === 'qid') c.q.img = '';
+  else if (a === 'oid') c.q.opts[c.oi].img = '';
+  else if (a === 'do') { c.q.opts.splice(c.oi, 1); if (c.q.correct === c.oi) c.q.correct = 0; else if (c.q.correct > c.oi) c.q.correct--; }
+  else if (a === 'ao') c.q.opts.push({ t: 'Option ' + (c.q.opts.length + 1), img: '' });
+  else return;
+  mark(); renderQs(); renderQAds(); renderS(); });
+
+/* settings */
+function renderS() {
+  $('#sOwner').value = D.settings.owner;
+  const mx = Math.min(MAXQ, Math.max(1, D.questions.length));
+  $('#sNum').max = mx; $('#sNum').value = Math.min(D.settings.num, mx);
+}
+$('#sOwner').oninput = e => { D.settings.owner = e.target.value; mark(); };
+$('#sNum').oninput = e => { D.settings.num = parseInt(e.target.value) || 1; mark(); };
+
+/* format bytes */
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return '';
+  const mb = bytes / (1024 * 1024);
+  return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB`;
+}
+
+/* ads */
+function renderAds() {
+  $('#adsOn').checked = !!D.settings.adsOn;
+  if (!Array.isArray(D.adLib)) D.adLib = [];
+  if (!D.adSlots) D.adSlots = { top: '', bottom: '' };
+
+  $('#adLibCount').textContent = D.adLib.length;
+  $('#uploadBtn').disabled = D.adLib.length >= 30;
+
+  const slotOpts = cur => `
+    <option value="" ${!cur ? 'selected' : ''}>None</option>
+    <option value="rotate" ${cur === 'rotate' ? 'selected' : ''}>Rotate through all ads</option>
+    ${D.adLib.map(a => `<option value="${a.id}" ${cur === a.id ? 'selected' : ''}>${esc(a.name || 'Ad')} (${a.type})</option>`).join('')}
+  `;
+  $('#slotTop').innerHTML = slotOpts(D.adSlots.top);
+  $('#slotBottom').innerHTML = slotOpts(D.adSlots.bottom);
+
+  if (!D.adLib.length) {
+    $('#adGrid').innerHTML = '<p class="mut" style="grid-column:1/-1">No ads in library yet. Drag & drop files or click "+ Upload ads" to add images or videos.</p>';
+    return;
+  }
+
+  $('#adGrid').innerHTML = D.adLib.map(a => `
+    <div class="card" data-adid="${a.id}" style="margin:0">
+      ${a.type === 'video'
+        ? `<video src="${a.src}" muted playsinline controls style="width:100%;max-height:130px;object-fit:cover;border-radius:6px;background:#000;display:block"></video>`
+        : `<img src="${a.src}" style="width:100%;max-height:130px;object-fit:cover;border-radius:6px;background:#f1f1f6;display:block">`
+      }
+      <div class="flex sp" style="margin-top:6px">
+        <span style="font-size:10px;font-weight:700;padding:2px 6px;border-radius:4px;background:#e8e8f2;color:var(--mute)">${a.type.toUpperCase()}</span>
+        <span class="mut" style="font-size:11px">${formatBytes(a.size)}</span>
+      </div>
+      <label>Name (max 40 chars)</label>
+      <input type="text" data-a="adn" maxlength="40" value="${esc(a.name)}">
+      <label>Click-through link (optional)</label>
+      <input type="text" data-a="adl" maxlength="300" value="${esc(a.link || '')}" placeholder="https://example.com/promo">
+      <div style="margin-top:10px;text-align:right">
+        <button class="btn del" data-a="addel" data-id="${a.id}">Delete</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+/* ads per question (dedicated list) */
+function renderQAds() {
+  const container = $('#qAdsList');
+  if (!container) return;
+
+  const options = (curVal) => `
+    <option value="" ${!curVal ? 'selected' : ''}>Default top banner</option>
+    <option value="none" ${curVal === 'none' ? 'selected' : ''}>No ad</option>
+    <option value="rotate" ${curVal === 'rotate' ? 'selected' : ''}>Rotate through all ads</option>
+    ${(D.adLib || []).map(a => `<option value="${a.id}" ${curVal === a.id ? 'selected' : ''}>${esc(a.name || 'Ad')} (${a.type})</option>`).join('')}
+  `;
+
+  // Bulk options dropdown
+  $('#bulkQAdSelect').innerHTML = options('');
+
+  if (!D.questions || !D.questions.length) {
+    container.innerHTML = '<p class="mut">No questions created yet.</p>';
+    return;
+  }
+
+  container.innerHTML = D.questions.map((q, qi) => {
+    const rawTxt = (q.text || `Question ${qi + 1}`).replace(/\{name\}/g, D.settings.owner || 'Friend');
+    const label = rawTxt.length > 40 ? rawTxt.slice(0, 40) + '...' : rawTxt;
+
+    let thumbHtml = '';
+    if (q.adId === 'none') {
+      thumbHtml = '<span class="mut" style="font-size:10px;font-weight:600">No ad</span>';
+    } else if (!q.adId) {
+      thumbHtml = '<span class="mut" style="font-size:10px">Default</span>';
+    } else if (q.adId === 'rotate') {
+      thumbHtml = '<span class="mut" style="font-size:10px;font-weight:600">Rotate</span>';
+    } else {
+      const ad = (D.adLib || []).find(a => a.id === q.adId);
+      if (ad) {
+        thumbHtml = ad.type === 'video'
+          ? `<video src="${ad.src}" muted style="width:100%;height:100%;object-fit:cover;display:block"></video>`
+          : `<img src="${ad.src}" style="width:100%;height:100%;object-fit:cover;display:block">`;
+      } else {
+        thumbHtml = '<span class="mut" style="font-size:10px">Default</span>';
+      }
+    }
+
+    return `
+      <div class="qad-row" data-qi="${qi}">
+        <div style="font-size:13px;font-weight:500;flex:1"><b>#${qi + 1}</b>: ${esc(label)}</div>
+        <div class="flex" style="gap:8px;align-items:center">
+          <div class="qad-thumb">${thumbHtml}</div>
+          <select data-qi="${qi}" class="qad-select" style="padding:6px 8px;border:1px solid var(--line);border-radius:6px;font:inherit;font-size:12px;min-width:170px">
+            ${options(q.adId || '')}
+          </select>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+$('#bulkApplyBtn').onclick = () => {
+  const choice = $('#bulkQAdSelect').value;
+  D.questions.forEach(q => q.adId = choice);
+  mark(); renderQAds(); renderQs();
+  toast('Assigned ad to all questions');
+};
+$('#bulkClearBtn').onclick = () => {
+  D.questions.forEach(q => q.adId = '');
+  mark(); renderQAds(); renderQs();
+  toast('Reset all questions to default');
+};
+
+$('#qAdsList').addEventListener('change', e => {
+  if (!e.target.classList.contains('qad-select')) return;
+  const qi = +e.target.dataset.qi;
+  if (!D.questions[qi]) return;
+  D.questions[qi].adId = e.target.value;
+  mark(); renderQAds(); renderQs();
+});
+
+$('#adsOn').onchange = e => { D.settings.adsOn = e.target.checked; mark(); };
+$('#slotTop').onchange = e => { D.adSlots.top = e.target.value; mark(); };
+$('#slotBottom').onchange = e => { D.adSlots.bottom = e.target.value; mark(); };
+
+const ag = $('#adGrid');
+ag.addEventListener('input', e => {
+  const c = e.target.closest('[data-adid]'); if (!c) return;
+  const ad = D.adLib.find(x => x.id === c.dataset.adid); if (!ad) return;
+  const a = e.target.dataset.a;
+  if (a === 'adn') { ad.name = e.target.value; mark(); }
+  if (a === 'adl') { ad.link = e.target.value; mark(); }
+});
+
+ag.addEventListener('click', async e => {
+  const b = e.target.closest('button[data-a="addel"]'); if (!b) return;
+  const id = b.dataset.id;
+  if (!confirm('Delete this ad from the library? It will be removed from all slots and questions.')) return;
+  try {
+    await api('/api/admin/ads/' + id, 'DELETE');
+    D.adLib = D.adLib.filter(x => x.id !== id);
+    if (D.adSlots.top === id) D.adSlots.top = '';
+    if (D.adSlots.bottom === id) D.adSlots.bottom = '';
+    for (const q of D.questions) { if (q.adId === id) q.adId = ''; }
+    renderAds();
+    renderQAds();
+    renderQs();
+    toast('Ad deleted');
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
+/* Browser-side image normalization (screenshots, BMP, AVIF, auto-downscale) */
+function isGif(u8) {
+  return u8.length >= 6 && u8[0] === 0x47 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x38 && (u8[4] === 0x37 || u8[4] === 0x39) && u8[5] === 0x61;
+}
+function isHeic(u8) {
+  if (u8.length < 12) return false;
+  const ftyp = String.fromCharCode(...u8.subarray(4, 8));
+  if (ftyp !== 'ftyp') return false;
+  const brand = String.fromCharCode(...u8.subarray(8, 12)).toLowerCase();
+  return ['heic', 'heix', 'hevc', 'mif1', 'msf1'].includes(brand);
+}
+
+async function normalizeImageFile(file) {
+  const arrBuf = await file.arrayBuffer();
+  const u8 = new Uint8Array(arrBuf);
+
+  if (isHeic(u8)) {
+    const testImg = new Image();
+    const testUrl = URL.createObjectURL(file);
+    const canDecode = await new Promise(res => {
+      testImg.onload = () => res(true);
+      testImg.onerror = () => res(false);
+      testImg.src = testUrl;
+    });
+    URL.revokeObjectURL(testUrl);
+    if (!canDecode) {
+      throw new Error('This browser cannot read HEIC images. Convert to JPG/PNG or open the admin in Safari.');
+    }
+  }
+
+  // Keep animated GIF untouched
+  if (isGif(u8)) {
+    if (file.size > 15 * 1024 * 1024) throw new Error('GIF image exceeds 15 MB limit');
+    return { blob: file, name: file.name || 'animation.gif', mime: 'image/gif' };
+  }
+
+  // Load into canvas to downscale and normalize
+  const blobUrl = URL.createObjectURL(file);
+  const img = await new Promise((res, rej) => {
+    const i = new Image();
+    i.onload = () => res(i);
+    i.onerror = () => rej(new Error('This image format could not be decoded by the browser'));
+    i.src = blobUrl;
+  }).finally(() => URL.revokeObjectURL(blobUrl));
+
+  let w = img.naturalWidth || img.width;
+  let h = img.naturalHeight || img.height;
+  const maxDim = 1600;
+  if (w > maxDim || h > maxDim) {
+    if (w > h) { h = Math.round(h * maxDim / w); w = maxDim; }
+    else { w = Math.round(w * maxDim / h); h = maxDim; }
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = w; canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(img, 0, 0, w, h);
+
+  // Check transparency
+  let hasAlpha = false;
+  try {
+    const data = ctx.getImageData(0, 0, Math.min(w, 50), Math.min(h, 50)).data;
+    for (let i = 3; i < data.length; i += 4) { if (data[i] < 255) { hasAlpha = true; break; } }
+  } catch {}
+
+  const outputMime = hasAlpha ? 'image/png' : 'image/jpeg';
+  const ext = hasAlpha ? '.png' : '.jpg';
+  const baseName = (file.name || 'screenshot').replace(/\.[^.]+$/, '');
+  const finalName = baseName + ext;
+
+  const blob = await new Promise(res => canvas.toBlob(res, outputMime, 0.85));
+  return { blob, name: finalName, mime: outputMime };
+}
+
+/* Upload helper with XHR progress */
+function uploadWithProgress(fileBlob, filename, mimeType, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `/api/admin/ads/upload?name=${encodeURIComponent(filename)}`);
+    xhr.setRequestHeader('Content-Type', mimeType || 'application/octet-stream');
+    xhr.setRequestHeader('X-CSRF-Token', CSRF);
+
+    xhr.upload.onprogress = e => {
+      if (e.lengthComputable && onProgress) {
+        onProgress(Math.round((e.loaded / e.total) * 100));
+      }
+    };
+
+    xhr.onload = () => {
+      let j = {};
+      try { j = JSON.parse(xhr.responseText); } catch {}
+      if (xhr.status >= 200 && xhr.status < 300 && j.ok) resolve(j.ad);
+      else reject(new Error(j.error || `Upload error (${xhr.status})`));
+    };
+    xhr.onerror = () => reject(new Error('Network error during upload'));
+    xhr.send(fileBlob);
+  });
+}
+
+function checkVideoPlayability(ad) {
+  if (ad.type !== 'video') return;
+  const v = document.createElement('video');
+  v.preload = 'metadata';
+  v.src = ad.src;
+  const timer = setTimeout(() => {
+    if (v.videoWidth === 0) {
+      toast(`⚠️ Notice: "${ad.name}" may use a codec (e.g. HEVC) that does not play on all browsers. H.264 MP4 is recommended.`);
+    }
+  }, 2500);
+  v.onerror = () => {
+    clearTimeout(timer);
+    toast(`⚠️ Notice: "${ad.name}" cannot be played by this browser. Re-exporting as H.264 MP4 or WebM is recommended.`);
+  };
+}
+
+async function handleFiles(fileList) {
+  const files = [...fileList];
+  if (!files.length) return;
+  if (D.adLib.length + files.length > 30) {
+    return toast(`Library limit is 30 ads (currently ${D.adLib.length})`);
+  }
+
+  const pBox = $('#uploadProgress'), pBar = $('#uploadProgressBar'), pTxt = $('#uploadStatusText'), pPct = $('#uploadPercentText');
+  pBox.classList.remove('hidden');
+  $('#uploadBtn').disabled = true;
+
+  let added = 0;
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    pTxt.textContent = `Uploading ${i + 1}/${files.length}: ${f.name || 'Ad'}`;
+    pBar.style.width = '0%'; pPct.textContent = '0%';
+
+    try {
+      let uploadBlob = f;
+      let uploadName = f.name || 'Ad';
+      let uploadMime = f.type || 'application/octet-stream';
+
+      // Check if image or video
+      const isVideo = f.type.startsWith('video/') || /\.(mp4|webm|mov|m4v|ogv)$/i.test(f.name);
+      if (isVideo) {
+        uploadName = f.name.replace(/\.[^.]+$/, '').slice(0, 40);
+        uploadMime = f.type || 'video/mp4';
+      } else {
+        // Normalize image (canvas downscale + format conversion)
+        const norm = await normalizeImageFile(f);
+        uploadBlob = norm.blob;
+        uploadName = norm.name.replace(/\.[^.]+$/, '').slice(0, 40);
+        uploadMime = norm.mime;
+      }
+
+      const ad = await uploadWithProgress(uploadBlob, uploadName, uploadMime, pct => {
+        pBar.style.width = pct + '%';
+        pPct.textContent = pct + '%';
+      });
+
+      D.adLib.push(ad);
+      added++;
+      checkVideoPlayability(ad);
+    } catch (err) {
+      toast(`Error on ${f.name || 'file'}: ${err.message}`);
+    }
+  }
+
+  pBox.classList.add('hidden');
+  $('#uploadBtn').disabled = D.adLib.length >= 30;
+
+  if (added > 0) {
+    renderAds();
+    renderQAds();
+    renderQs();
+    toast(`Successfully added ${added} ad${added !== 1 ? 's' : ''}`);
+  }
+}
+
+$('#adFileInput').onchange = e => {
+  handleFiles(e.target.files);
+  e.target.value = '';
+};
+
+// Drag & Drop
+const dz = $('#adDropZone');
+dz.onclick = () => $('#adFileInput').click();
+dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('drop-active'); });
+dz.addEventListener('dragleave', () => dz.classList.remove('drop-active'));
+dz.addEventListener('drop', e => {
+  e.preventDefault(); dz.classList.remove('drop-active');
+  if (e.dataTransfer && e.dataTransfer.files) handleFiles(e.dataTransfer.files);
+});
+
+// Clipboard Paste (Ctrl+V) when Ads tab is open
+window.addEventListener('paste', e => {
+  if ($('#tA').classList.contains('hidden')) return;
+  const items = e.clipboardData && e.clipboardData.files;
+  if (items && items.length) {
+    e.preventDefault();
+    handleFiles(items);
+  }
+});
+
+/* board (acts immediately) */
+function renderBoard() {
+  $('#adminBoard').innerHTML = D.board.length ? D.board.map((e, i) => `<div class="row"><span class="rk">${i + 1}</span><span class="nmx">${esc(e.n)}</span><span class="sc">${e.s}/${e.t}</span><button class="btn del" data-id="${e.id}">×</button></div>`).join('') : '<p class="mut">No entries yet.</p>';
+}
+$('#adminBoard').addEventListener('click', async e => { const id = e.target.dataset.id; if (!id) return;
+  await api('/api/admin/board/' + id, 'DELETE'); D.board = D.board.filter(x => x.id !== id); renderBoard(); });
+$('#clrBoard').onclick = async () => { if (!confirm('Clear the whole Friendboard?')) return; await api('/api/admin/board', 'DELETE'); D.board = []; renderBoard(); };
+
+/* save */
+$('#saveAll').onclick = async () => {
+  try {
+    const r = await api('/api/admin/data', 'PUT', { settings: D.settings, questions: D.questions, adLib: D.adLib, adSlots: D.adSlots });
+    D.settings = r.settings; if (r.adLib) D.adLib = r.adLib; if (r.adSlots) D.adSlots = r.adSlots; dirty = false; $('#dirty').textContent = ''; renderS(); renderAds(); renderQAds(); renderQs(); toast('Saved');
+  } catch (e) { toast(e.message); }
+};
+
+/* account */
+$('#chPw').onclick = async () => {
+  try { await api('/api/admin/password', 'POST', { current: $('#curPw').value, next: $('#newPw').value });
+    $('#curPw').value = $('#newPw').value = ''; toast('Password changed'); } catch (e) { toast(e.message); }
+};
+$('#chEm').onclick = async () => {
+  try { const r = await api('/api/admin/email/request', 'POST', { password: $('#emPw').value, newEmail: $('#newEm').value });
+    $('#emPw').value = $('#newEm').value = ''; toast(r.message); } catch (e) { toast(e.message); }
+};
+$('#logout').onclick = async () => { try { await api('/api/admin/logout', 'POST', {}); } catch {} location.href = '/'; };
+
+(async () => {
+  const me = await api('/api/admin/me'); CSRF = me.csrf;
+  $('#meUser').textContent = me.username; $('#meMail').textContent = me.email;
+  load();
+})();
+</script>
+</body>
+</html>

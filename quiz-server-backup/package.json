@@ -1,0 +1,16 @@
+{
+  "name": "friend-quiz",
+  "version": "2.0.0",
+  "description": "How well do you know me? friend quiz with secure admin panel",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "admin-emails": "node scripts/list-admin-emails.js",
+    "support-recovery": "node scripts/support-recovery.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "express": "^4.21.2",
+    "nodemailer": "^6.9.16"
+  }
+}

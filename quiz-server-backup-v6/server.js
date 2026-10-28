@@ -1,0 +1,667 @@
+require('./env');
+const express = require('express');
+const crypto = require('crypto');
+const path = require('path');
+const fs = require('fs');
+const bcrypt = require('bcryptjs');
+const store = require('./store');
+const { sendMail } = require('./mailer');
+
+const PORT = process.env.PORT || 3000;
+const PROD = process.env.NODE_ENV === 'production';
+const APP_URL = (process.env.APP_URL || `http://localhost:${PORT}`).replace(/\/$/, '');
+const COOKIE_SECURE = process.env.COOKIE_SECURE === 'true' || PROD; // use HTTPS in production
+const MAXQ = 100, MAX_QUIZ_NUM = 20, MINO = 2, MAXO = 8;
+const TOKEN_MIN = 30;           // recovery / email links last 30 minutes
+const SESSION_MS = 8 * 3600 * 1000;
+const MAX_VIDEO_MB = Math.max(1, Math.min(100, parseInt(process.env.MAX_VIDEO_MB) || 25));
+const MAX_VIDEO_BYTES = MAX_VIDEO_MB * 1024 * 1024;
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MB limit for images
+const db = () => store.get();
+const uid = store.uid;
+const sha = s => crypto.createHash('sha256').update(s).digest('hex');
+const safeEq = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); };
+
+/* ================= helpers ================= */
+const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]+\.[^\s@]{2,}$/;
+const USER_RE = /^[a-zA-Z0-9_.-]{3,30}$/;
+const normEmail = e => String(e || '').trim().toLowerCase();
+function passwordProblem(pw, username) {
+  pw = String(pw || '');
+  if (pw.length < 10) return 'Password must be at least 10 characters';
+  if (pw.length > 72) return 'Password must be 72 characters or fewer';
+  if (username && pw.toLowerCase().includes(String(username).toLowerCase())) return 'Password must not contain the username';
+  return null;
+}
+const hashPw = pw => bcrypt.hash(pw, 12);
+const DUMMY_HASH = bcrypt.hashSync('not-a-real-password', 12); // so unknown users cost the same time as real ones
+const maskEmail = e => { const [u, d] = String(e).split('@'); return (u[0] || '') + '***@' + (d || ''); };
+
+function limiter(max, windowMs) {
+  const m = new Map();
+  const live = k => { const a = (m.get(k) || []).filter(t => t > Date.now() - windowMs); m.set(k, a); return a; };
+  return { blocked: k => live(k).length >= max, hit: k => { const a = live(k); a.push(Date.now()); m.set(k, a); }, clear: k => m.delete(k) };
+}
+const loginIp = limiter(10, 15 * 60e3), loginId = limiter(5, 15 * 60e3);
+const forgotIp = limiter(5, 15 * 60e3), forgotMail = limiter(3, 60 * 60e3);
+const tokenIp = limiter(30, 15 * 60e3), setupIp = limiter(5, 15 * 60e3), reauth = limiter(5, 15 * 60e3);
+
+function cookie(req, name) {
+  const m = (req.headers.cookie || '').split(';').map(s => s.trim()).find(s => s.startsWith(name + '='));
+  return m ? decodeURIComponent(m.slice(name.length + 1)) : null;
+}
+
+/* ---------- sessions (kept in memory; admins must log in again after a server restart) ---------- */
+const sessions = new Map(); // sha(token) -> { adminId, csrf, exp }
+function startSession(res, adminId) {
+  const t = crypto.randomBytes(32).toString('hex');
+  sessions.set(sha(t), { adminId, csrf: crypto.randomBytes(24).toString('hex'), exp: Date.now() + SESSION_MS });
+  res.cookie('fq_sid', t, { httpOnly: true, sameSite: 'strict', secure: COOKIE_SECURE, maxAge: SESSION_MS, path: '/' });
+}
+function endSessions(adminId, exceptHash) {
+  for (const [k, s] of sessions) if (s.adminId === adminId && k !== exceptHash) sessions.delete(k);
+}
+function sessionOf(req) {
+  const t = cookie(req, 'fq_sid'); if (!t) return null;
+  const key = sha(t), s = sessions.get(key);
+  if (!s) return null;
+  if (s.exp < Date.now()) { sessions.delete(key); return null; }
+  // role + status are re-checked on the SERVER on every request
+  const admin = db().admins.find(a => a.id === s.adminId && a.role === 'admin' && a.status === 'active');
+  if (!admin) { sessions.delete(key); return null; }
+  return { key, s, admin };
+}
+function requireAdmin(req, res, next) {
+  const x = sessionOf(req);
+  if (!x) return res.status(401).json({ error: 'Admin login required' });
+  if (req.method !== 'GET') {
+    // CSRF: same-origin check + secret token that only our own admin page knows
+    const o = req.headers.origin;
+    if (o && new URL(o).host !== req.headers.host) return res.status(403).json({ error: 'Blocked (origin)' });
+    if (!safeEq(req.headers['x-csrf-token'] || '', x.s.csrf)) return res.status(403).json({ error: 'Blocked (CSRF)' });
+  }
+  req.admin = x.admin; req.sess = x; next();
+}
+
+/* ---------- one-time tokens (only the HASH is stored; single use; 30 minutes) ---------- */
+function purgeTokens() { const d = db(); d.tokens = d.tokens.filter(t => !t.used && t.exp > Date.now()); }
+function makeToken(type, adminId, payload = {}) {
+  const d = db(); purgeTokens();
+  d.tokens = d.tokens.filter(t => !(t.type === type && t.adminId === adminId)); // newest link replaces older ones
+  const raw = crypto.randomBytes(32).toString('hex');
+  d.tokens.push({ id: uid(), type, adminId, hash: sha(raw), payload, exp: Date.now() + TOKEN_MIN * 60e3, used: false });
+  store.save();
+  return raw;
+}
+function findToken(raw, types) {
+  if (!/^[a-f0-9]{64}$/.test(String(raw || ''))) return null;
+  const h = sha(raw);
+  return db().tokens.find(t => safeEq(t.hash, h) && !t.used && t.exp > Date.now() && types.includes(t.type)) || null;
+}
+const useToken = t => { t.used = true; purgeTokens(); store.save(); };
+const mail = (to, subject, text) => sendMail({ to, subject, text }).catch(e => console.error('[mail] failed:', e.message));
+
+/* ---------- first admin: setup code known only to whoever runs the server ---------- */
+let SETUP_CODE = null;
+function prepareSetup() {
+  if (db().admins.length) { SETUP_CODE = null; return; }
+  SETUP_CODE = process.env.ADMIN_SETUP_CODE || crypto.randomBytes(6).toString('hex'); // 12 chars
+  if (SETUP_CODE.length < 12) { console.error('ADMIN_SETUP_CODE must be at least 12 characters.'); process.exit(1); }
+  console.log('\n==========================================================');
+  console.log(' FIRST-TIME ADMIN SETUP');
+  console.log(` 1. Open  ${APP_URL}/admin/setup`);
+  console.log(process.env.ADMIN_SETUP_CODE ? ' 2. Use the ADMIN_SETUP_CODE from your .env file' : ` 2. Setup code (shown only here): ${SETUP_CODE}`);
+  console.log(' This closes for good once the first admin exists.');
+  console.log('==========================================================\n');
+}
+
+/* ================= app ================= */
+const app = express();
+app.disable('x-powered-by');
+if (process.env.TRUST_PROXY) app.set('trust proxy', process.env.TRUST_PROXY === 'true' ? 1 : process.env.TRUST_PROXY);
+app.use(express.json({ limit: '30mb' }));
+app.use((req, res, next) => {
+  res.set({ 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer' });
+  if (COOKIE_SECURE) res.set('Strict-Transport-Security', 'max-age=15552000');
+  next();
+});
+app.use(express.static(path.join(__dirname, 'public')));
+
+/* ----- static uploads serving (locked-down CSP, nosniff, no directory listing) ----- */
+const uploadDir = store.UPLOAD_DIR;
+if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir, { recursive: true });
+app.use('/uploads', (req, res, next) => {
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.set('Content-Security-Policy', "default-src 'none'; media-src 'self'; img-src 'self'");
+  if (req.method !== 'GET' && req.method !== 'HEAD') return res.status(405).end();
+  next();
+}, express.static(uploadDir, { dotfiles: 'deny', index: false }));
+
+/* ----- admin pages (public login pages; the panel itself needs a session) ----- */
+const view = f => (req, res) => res.sendFile(path.join(__dirname, 'views', f));
+app.get(['/admin/login', '/admin/forgot', '/admin/recover', '/admin/confirm-email'], view('auth.html'));
+app.get('/admin/setup', (req, res) => db().admins.length ? res.redirect('/admin/login') : view('auth.html')(req, res));
+app.get('/admin', (req, res) => sessionOf(req) ? view('admin.html')(req, res) : res.redirect('/admin/login'));
+
+/* ================= public quiz API (no password, username only) ================= */
+app.get('/api/quiz', (req, res) => {
+  const d = db();
+  const n = Math.max(1, Math.min(MAX_QUIZ_NUM, parseInt(d.settings.num) || 20));
+  const pool = d.questions || [];
+  const count = Math.min(n, pool.length);
+  const adsOn = !!d.settings.adsOn;
+  res.json({
+    owner: d.settings.owner,
+    adsOn,
+    adLib: adsOn ? d.adLib.map(a => ({ id: a.id, type: a.type, src: a.src, link: a.link, name: a.name })) : [],
+    adSlots: adsOn ? d.adSlots : { top: '', bottom: '' },
+    questions: pool.slice(0, count).map(q => ({
+      id: q.id,
+      category: q.category || 'Friends',
+      text: q.text,
+      img: q.img,
+      opts: q.opts,
+      adId: adsOn ? (q.adId || '') : '',
+      adIds: adsOn ? (Array.isArray(q.adIds) && q.adIds.length ? q.adIds : (q.adId ? [q.adId] : [])) : []
+    })) // correct answers never sent
+  });
+});
+// A username is just a label, NOT proof of identity. Two people can use the same name, so each
+// result has its own id and same names are shown as "Name", "Name (2)" ...
+function boardOut() {
+  const sorted = [...db().board].sort((a, b) => b.s / b.t - a.s / a.t || b.s - a.s);
+  const seen = {};
+  return sorted.map(e => { const k = e.n.toLowerCase(); seen[k] = (seen[k] || 0) + 1; return { id: e.id, n: seen[k] > 1 ? `${e.n} (${seen[k]})` : e.n, s: e.s, t: e.t }; });
+}
+app.get('/api/board', (req, res) => res.json(boardOut()));
+
+const plays = new Map();
+setInterval(() => { const cut = Date.now() - 3600000; for (const [k, p] of plays) if (p.t < cut) plays.delete(k); }, 600000).unref();
+app.post('/api/start', (req, res) => {
+  const name = String(req.body.name || '').replace(/\s+/g, ' ').trim().slice(0, 20);
+  if (!name) return res.status(400).json({ error: 'Username required' });
+  const d = db();
+  const n = Math.max(1, Math.min(MAX_QUIZ_NUM, parseInt(d.settings.num) || 20));
+  const pool = d.questions || [];
+  const playId = crypto.randomBytes(12).toString('hex');
+  const adsOn = !!d.settings.adsOn;
+
+  let baseQuestions;
+  if (pool.length === n) {
+    // Exactly N: all in saved order
+    baseQuestions = [...pool];
+  } else if (pool.length > n) {
+    // MORE than N: each player gets a random set of N of them (different random set and order per player)
+    const shuffledPool = [...pool];
+    for (let i = shuffledPool.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [shuffledPool[i], shuffledPool[j]] = [shuffledPool[j], shuffledPool[i]];
+    }
+    baseQuestions = shuffledPool.slice(0, n);
+  } else {
+    // Fewer than N: give all of them
+    baseQuestions = [...pool];
+  }
+
+  const correctMap = {};
+  const playerQuestions = baseQuestions.map(q => {
+    // Map options with their original index
+    const indexed = (q.opts || []).map((opt, origIdx) => ({ opt, origIdx }));
+    // Shuffle options randomly for every new player entry
+    for (let i = indexed.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [indexed[i], indexed[j]] = [indexed[j], indexed[i]];
+    }
+    // Track where the original correct answer landed in the shuffled options
+    const shuffledCorrect = indexed.findIndex(x => x.origIdx === q.correct);
+    correctMap[q.id] = shuffledCorrect >= 0 ? shuffledCorrect : (q.correct || 0);
+
+    return {
+      id: q.id,
+      category: q.category || 'Friends',
+      text: q.text,
+      img: q.img,
+      opts: indexed.map(x => x.opt),
+      adId: adsOn ? (q.adId || '') : '',
+      adIds: adsOn ? (Array.isArray(q.adIds) && q.adIds.length ? q.adIds : (q.adId ? [q.adId] : [])) : []
+    };
+  });
+
+  plays.set(playId, {
+    name,
+    qids: baseQuestions.map(q => q.id),
+    correctMap,
+    answered: new Set(),
+    score: 0,
+    done: false,
+    t: Date.now()
+  });
+
+  res.json({ playId, questions: playerQuestions });
+});
+app.post('/api/exit', (req, res) => {
+  const playId = req.body && req.body.playId;
+  if (playId && plays.has(playId)) {
+    plays.delete(playId);
+  }
+  res.json({ ok: true });
+});
+app.post('/api/skip', (req, res) => {
+  res.status(400).json({ error: 'Skipping questions is disabled for this quiz.' });
+});
+app.post('/api/answer', (req, res) => {
+  const p = plays.get(req.body.playId);
+  if (!p || p.done) return res.status(400).json({ error: 'Invalid play' });
+  const q = db().questions.find(x => x.id === req.body.qid);
+  if (!q || !p.qids.includes(q.id) || p.answered.has(q.id)) return res.status(400).json({ error: 'Invalid question' });
+  p.answered.add(q.id);
+  const expectedCorrect = (p.correctMap && p.correctMap[q.id] !== undefined) ? p.correctMap[q.id] : q.correct;
+  if (Number(req.body.choice) === expectedCorrect) p.score++;
+  res.json({ correctIndex: expectedCorrect });
+});
+app.post('/api/finish', (req, res) => {
+  const p = plays.get(req.body.playId);
+  if (!p || p.done) return res.status(400).json({ error: 'Invalid play' });
+  p.done = true;
+  const d = db(), entry = { id: uid(), n: p.name, s: p.score, t: p.qids.length };
+  d.board.push(entry); if (d.board.length > 1000) d.board.shift();
+  store.save(); plays.delete(req.body.playId);
+  const board = boardOut();
+  res.json({ me: entry.id, score: entry.s, total: entry.t, board });
+});
+
+/* ================= admin accounts ================= */
+const ip = req => req.ip || req.socket.remoteAddress || 'x';
+const GENERIC_BAD = 'Invalid username/email or password';
+
+app.get('/api/admin/setup-status', (req, res) => res.json({ needed: db().admins.length === 0 }));
+
+app.post('/api/admin/setup', async (req, res) => {
+  const d = db();
+  if (d.admins.length || !SETUP_CODE) return res.status(403).json({ error: 'Setup is closed' });
+  if (setupIp.blocked(ip(req))) return res.status(429).json({ error: 'Too many attempts. Try later.' });
+  setupIp.hit(ip(req));
+  const { code, username, email, password } = req.body || {};
+  if (!safeEq(String(code || ''), SETUP_CODE)) return res.status(403).json({ error: 'Wrong setup code' });
+  if (!USER_RE.test(username || '')) return res.status(400).json({ error: 'Username: 3-30 letters, numbers, . _ -' });
+  if (!EMAIL_RE.test(normEmail(email))) return res.status(400).json({ error: 'Enter a valid email' });
+  const pp = passwordProblem(password, username); if (pp) return res.status(400).json({ error: pp });
+  const admin = { id: uid(), username: String(username), email: normEmail(email), passwordHash: await hashPw(password),
+    role: 'admin', status: 'active', createdAt: new Date().toISOString(), passwordChangedAt: null, lastLoginAt: null };
+  d.admins.push(admin); store.save(); store.audit('admin_created', admin.id);
+  SETUP_CODE = null; // first-admin setup is now closed for good
+  startSession(res, admin.id); res.json({ ok: true });
+});
+
+app.post('/api/admin/login', async (req, res) => {
+  const id = String(req.body.identifier || '').trim().toLowerCase().slice(0, 100), pw = String(req.body.password || '').slice(0, 200);
+  if (loginIp.blocked(ip(req)) || loginId.blocked(id)) return res.status(429).json({ error: 'Too many attempts. Wait 15 minutes.' });
+  loginIp.hit(ip(req)); loginId.hit(id);
+  const a = db().admins.find(x => x.username.toLowerCase() === id || x.email === id);
+  const ok = await bcrypt.compare(pw, a ? a.passwordHash : DUMMY_HASH);
+  if (!a || !ok || a.status !== 'active' || a.role !== 'admin') { if (a) store.audit('login_failed', a.id); return res.status(401).json({ error: GENERIC_BAD }); }
+  loginIp.clear(ip(req)); loginId.clear(id);
+  a.lastLoginAt = new Date().toISOString(); store.save(); store.audit('login', a.id);
+  startSession(res, a.id); res.json({ ok: true });
+});
+app.post('/api/admin/logout', requireAdmin, (req, res) => {
+  sessions.delete(req.sess.key); res.clearCookie('fq_sid', { path: '/' }); store.audit('logout', req.admin.id); res.json({ ok: true });
+});
+app.get('/api/admin/me', requireAdmin, (req, res) =>
+  res.json({ username: req.admin.username, email: maskEmail(req.admin.email), csrf: req.sess.s.csrf }));
+
+/* ----- forgot username / password (never reveals whether an email has an account) ----- */
+app.post('/api/admin/forgot', (req, res) => {
+  const reply = () => res.json({ ok: true, message: 'If that email belongs to an admin account, a recovery link has been sent.' });
+  if (forgotIp.blocked(ip(req))) return reply();
+  forgotIp.hit(ip(req));
+  const email = normEmail(req.body.email);
+  if (!EMAIL_RE.test(email) || forgotMail.blocked(email)) return reply();
+  forgotMail.hit(email);
+  const a = db().admins.find(x => x.email === email && x.status === 'active');
+  if (a) {
+    const raw = makeToken('recover', a.id);
+    store.audit('recovery_requested', a.id);
+    mail(a.email, 'Quiz admin account recovery',
+      `Someone asked to recover the admin account for this quiz.\n\nOpen this link within ${TOKEN_MIN} minutes to see your username and set a new password:\n${APP_URL}/admin/recover?token=${raw}\n\nThe link works once. If this was not you, ignore this email: nothing has changed.`);
+  }
+  reply();
+});
+// Opening the link does not use it up (mail scanners open links); resetting the password does.
+app.get('/api/admin/recover/check', (req, res) => {
+  if (tokenIp.blocked(ip(req))) return res.status(429).json({ error: 'Too many attempts' });
+  tokenIp.hit(ip(req));
+  const t = findToken(req.query.token, ['recover']);
+  const a = t && db().admins.find(x => x.id === t.adminId && x.status === 'active');
+  if (!a) return res.status(400).json({ error: 'This link is invalid or has expired' });
+  res.json({ ok: true, username: a.username });
+});
+app.post('/api/admin/recover/reset', async (req, res) => {
+  if (tokenIp.blocked(ip(req))) return res.status(429).json({ error: 'Too many attempts' });
+  tokenIp.hit(ip(req));
+  const t = findToken(req.body.token, ['recover']);
+  const a = t && db().admins.find(x => x.id === t.adminId && x.status === 'active');
+  if (!a) return res.status(400).json({ error: 'This link is invalid or has expired' });
+  const pp = passwordProblem(req.body.password, a.username); if (pp) return res.status(400).json({ error: pp });
+  a.passwordHash = await hashPw(req.body.password); a.passwordChangedAt = new Date().toISOString();
+  useToken(t); endSessions(a.id); store.audit('password_reset', a.id);
+  mail(a.email, 'Your quiz admin password was changed', 'Your admin password was just changed using a recovery link. If this was not you, contact your support team immediately.');
+  res.json({ ok: true });
+});
+app.post('/api/admin/recover/done', (req, res) => { // "I only needed my username"
+  const t = findToken(req.body.token, ['recover']); if (t) useToken(t); res.json({ ok: true });
+});
+
+/* ----- change password / email (admin must be logged in) ----- */
+app.post('/api/admin/password', requireAdmin, async (req, res) => {
+  const a = req.admin;
+  if (reauth.blocked(a.id)) return res.status(429).json({ error: 'Too many attempts. Wait 15 minutes.' });
+  reauth.hit(a.id);
+  if (!await bcrypt.compare(String(req.body.current || ''), a.passwordHash)) return res.status(401).json({ error: 'Current password is wrong' });
+  const pp = passwordProblem(req.body.next, a.username); if (pp) return res.status(400).json({ error: pp });
+  a.passwordHash = await hashPw(req.body.next); a.passwordChangedAt = new Date().toISOString();
+  store.save(); endSessions(a.id, req.sess.key); store.audit('password_changed', a.id); reauth.clear(a.id);
+  mail(a.email, 'Your quiz admin password was changed', 'Your admin password was just changed from the settings page. If this was not you, contact your support team immediately.');
+  res.json({ ok: true });
+});
+// Step 1: logged in + password re-entered -> approval link goes to the CURRENT email.
+app.post('/api/admin/email/request', requireAdmin, async (req, res) => {
+  const a = req.admin;
+  if (reauth.blocked(a.id)) return res.status(429).json({ error: 'Too many attempts. Wait 15 minutes.' });
+  reauth.hit(a.id);
+  if (!await bcrypt.compare(String(req.body.password || ''), a.passwordHash)) return res.status(401).json({ error: 'Password is wrong' });
+  reauth.clear(a.id);
+  const ne = normEmail(req.body.newEmail);
+  if (!EMAIL_RE.test(ne)) return res.status(400).json({ error: 'Enter a valid email' });
+  if (ne === a.email) return res.status(400).json({ error: 'That is already your email' });
+  if (db().admins.some(x => x.id !== a.id && x.email === ne)) return res.status(400).json({ error: 'That email cannot be used' });
+  const raw = makeToken('email_old', a.id, { newEmail: ne });
+  store.audit('email_change_requested', a.id);
+  mail(a.email, 'Approve changing your quiz admin email',
+    `A request was made to change the admin email on this quiz.\n\nIf it was you, approve it within ${TOKEN_MIN} minutes:\n${APP_URL}/admin/confirm-email?token=${raw}\n\nWe will then send a second link to the NEW address. If it was not you, ignore this email and change your password.`);
+  res.json({ ok: true, message: 'Check your current email and approve the change.' });
+});
+// Step 2 (link from the old email) and step 3 (link from the new email).
+app.post('/api/admin/email/confirm', (req, res) => {
+  if (tokenIp.blocked(ip(req))) return res.status(429).json({ error: 'Too many attempts' });
+  tokenIp.hit(ip(req));
+  const t = findToken(req.body.token, ['email_old', 'email_new']);
+  const a = t && db().admins.find(x => x.id === t.adminId && x.status === 'active');
+  if (!a) return res.status(400).json({ error: 'This link is invalid or has expired' });
+  const ne = t.payload.newEmail;
+  if (db().admins.some(x => x.id !== a.id && x.email === ne)) { useToken(t); return res.status(400).json({ error: 'That email cannot be used' }); }
+  if (t.type === 'email_old') {
+    useToken(t);
+    const raw = makeToken('email_new', a.id, { newEmail: ne, oldEmail: a.email });
+    mail(ne, 'Confirm your new quiz admin email',
+      `Confirm that this address should become the admin email for the quiz:\n${APP_URL}/admin/confirm-email?token=${raw}\n\nThe link works once and expires in ${TOKEN_MIN} minutes.`);
+    return res.json({ ok: true, step: 'old', message: 'Approved. Now open the link we sent to your NEW email to finish.' });
+  }
+  const oldEmail = a.email;
+  a.email = ne; useToken(t); store.save(); store.audit('email_changed', a.id);
+  mail(oldEmail, 'Your quiz admin email was changed', 'The admin email for this quiz was changed to a new address. If this was not you, contact your support team immediately.');
+  res.json({ ok: true, step: 'new', message: 'Your admin email has been updated.' });
+});
+
+/* ================= protected admin settings & ad library ================= */
+function detectFileType(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 8) return null;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (buf.length >= 8 &&
+      buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
+      buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) {
+    return { mime: 'image/png', ext: '.png', type: 'image' };
+  }
+  // JPEG: FF D8 FF
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { mime: 'image/jpeg', ext: '.jpg', type: 'image' };
+  }
+  // GIF: GIF87a or GIF89a
+  if (buf.length >= 6 &&
+      buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38 &&
+      (buf[4] === 0x37 || buf[4] === 0x39) && buf[5] === 0x61) {
+    return { mime: 'image/gif', ext: '.gif', type: 'image' };
+  }
+  // BMP: 42 4D ('BM')
+  if (buf.length >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) {
+    return { mime: 'image/bmp', ext: '.bmp', type: 'image' };
+  }
+  // WEBP: RIFF....WEBP
+  if (buf.length >= 12 &&
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return { mime: 'image/webp', ext: '.webp', type: 'image' };
+  }
+  // AVIF: ....ftyp and avif / avis
+  if (buf.length >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+    const brand = buf.subarray(8, 12).toString('ascii');
+    if (brand === 'avif' || brand === 'avis') {
+      return { mime: 'image/avif', ext: '.avif', type: 'image' };
+    }
+    // MP4, MOV, M4V
+    return { mime: 'video/mp4', ext: '.mp4', type: 'video' };
+  }
+  // QuickTime MOV without ftyp (moov, mdat, wide)
+  if (buf.length >= 8) {
+    const atom = buf.subarray(4, 8).toString('ascii');
+    if (['moov', 'mdat', 'wide'].includes(atom)) {
+      return { mime: 'video/mp4', ext: '.mov', type: 'video' };
+    }
+  }
+  // WEBM / Matroska: 1A 45 DF A3
+  if (buf.length >= 12 &&
+      buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+    const head = buf.subarray(0, Math.min(buf.length, 256)).toString('binary');
+    if (head.includes('webm') || head.includes('matroska')) {
+      return { mime: 'video/webm', ext: '.webm', type: 'video' };
+    }
+  }
+  // OGG: 4F 67 67 53 ('OggS')
+  if (buf.length >= 4 &&
+      buf[0] === 0x4f && buf[1] === 0x67 && buf[2] === 0x67 && buf[3] === 0x53) {
+    return { mime: 'video/ogg', ext: '.ogv', type: 'video' };
+  }
+  return null;
+}
+
+function validLink(v) {
+  if (typeof v !== 'string') return '';
+  const s = v.trim();
+  if (!s || s.length > 300) return '';
+  try {
+    const u = new URL(s);
+    if (u.protocol === 'http:' || u.protocol === 'https:') return s;
+  } catch {}
+  return '';
+}
+
+const img = v => (typeof v === 'string' && (v === '' || /^data:image\/(png|jpe?g|webp|gif);base64,/.test(v))) ? v : '';
+const str = (v, n) => String(v ?? '').slice(0, n);
+
+/* ----- Ad library upload & delete (accepts any Content-Type as raw bytes, identifies by real signature) ----- */
+app.post(
+  '/api/admin/ads/upload',
+  requireAdmin,
+  express.raw({ type: () => true, limit: '100mb' }),
+  (req, res) => {
+    const d = db();
+    if (d.adLib.length >= 30) {
+      return res.status(400).json({ error: 'Library limit reached (maximum 30 ads)' });
+    }
+
+    const buf = req.body;
+    if (!Buffer.isBuffer(buf) || buf.length === 0) {
+      return res.status(400).json({ error: 'Empty file body received' });
+    }
+
+    const detected = detectFileType(buf);
+    const declaredMime = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+
+    if (!detected) {
+      return res.status(400).json({
+        error: `Unsupported file type (declared: "${declaredMime || 'none'}"). Upload a PNG, JPG, WEBP, GIF, BMP, AVIF, MP4, MOV, WEBM, or OGG.`
+      });
+    }
+
+    if (detected.type === 'image' && buf.length > MAX_IMAGE_BYTES) {
+      const actMb = (buf.length / (1024 * 1024)).toFixed(1);
+      return res.status(400).json({ error: `Image is ${actMb} MB (exceeds maximum 8 MB limit)` });
+    }
+    if (detected.type === 'video' && buf.length > MAX_VIDEO_BYTES) {
+      const actMb = (buf.length / (1024 * 1024)).toFixed(1);
+      return res.status(400).json({ error: `Video is ${actMb} MB (exceeds maximum ${MAX_VIDEO_MB} MB limit)` });
+    }
+
+    if (declaredMime && declaredMime !== 'application/octet-stream' && !declaredMime.startsWith('application/x-')) {
+      const declaredIsVideo = declaredMime.startsWith('video/');
+      const declaredIsImage = declaredMime.startsWith('image/');
+      if ((declaredIsVideo && detected.type !== 'video') || (declaredIsImage && detected.type !== 'image')) {
+        return res.status(400).json({
+          error: `Declared Content-Type (${declaredMime}) does not match detected file content (${detected.mime})`
+        });
+      }
+    }
+
+    const fname = `ad-${crypto.randomBytes(12).toString('hex')}${detected.ext}`;
+    const fpath = path.join(store.UPLOAD_DIR, fname);
+
+    try {
+      if (!fs.existsSync(store.UPLOAD_DIR)) fs.mkdirSync(store.UPLOAD_DIR, { recursive: true });
+      fs.writeFileSync(fpath, buf);
+    } catch (e) {
+      console.error('[ads] failed to save file:', e.message);
+      return res.status(500).json({ error: 'Could not write file to disk' });
+    }
+
+    let name = String(req.query.name || '').trim().replace(/[<>"/\\?*%:|]/g, '').slice(0, 40);
+    if (!name) name = detected.type === 'video' ? 'Video ad' : 'Image ad';
+
+    const ad = {
+      id: uid(),
+      type: detected.type,
+      src: `/uploads/${fname}`,
+      name,
+      link: '',
+      size: buf.length
+    };
+    d.adLib.push(ad);
+    store.save();
+    res.json({ ok: true, ad });
+  }
+);
+
+app.delete('/api/admin/ads/:id', requireAdmin, (req, res) => {
+  const d = db();
+  const id = String(req.params.id || '');
+  const idx = d.adLib.findIndex(a => a.id === id);
+  if (idx === -1) return res.status(404).json({ error: 'Ad not found' });
+  const [ad] = d.adLib.splice(idx, 1);
+
+  if (ad.src && ad.src.startsWith('/uploads/')) {
+    const filename = path.basename(ad.src);
+    const filepath = path.join(store.UPLOAD_DIR, filename);
+    try {
+      if (fs.existsSync(filepath)) fs.unlinkSync(filepath);
+    } catch (e) {
+      console.error('[ads] failed to delete file:', e.message);
+    }
+  }
+
+  if (d.adSlots.top === id) d.adSlots.top = '';
+  if (d.adSlots.bottom === id) d.adSlots.bottom = '';
+
+  for (const q of d.questions) {
+    if (Array.isArray(q.adIds)) {
+      q.adIds = q.adIds.filter(x => x !== id);
+    }
+    if (q.adId === id) q.adId = q.adIds ? (q.adIds[0] || '') : '';
+  }
+
+  store.save();
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/data', requireAdmin, (req, res) => {
+  const d = db();
+  res.json({
+    settings: d.settings,
+    questions: d.questions,
+    adLib: d.adLib,
+    adSlots: d.adSlots,
+    board: boardOut()
+  });
+});
+
+app.put('/api/admin/data', requireAdmin, (req, res) => {
+  const b = req.body || {};
+  if (!Array.isArray(b.questions) || b.questions.length < 1) return res.status(400).json({ error: 'Add at least one question' });
+  if (b.questions.length > MAXQ) return res.status(400).json({ error: `Maximum ${MAXQ} questions` });
+  const d = db();
+  const validAdIds = new Set(d.adLib.map(a => a.id));
+  const validSpecial = new Set(['', 'none', 'rotate', 'default_top', 'default_bottom']);
+  const validCats = new Set(['Friends', 'Trust', 'Couples', 'Family', 'Fun']);
+
+  const questions = [];
+  for (const q of b.questions) {
+    if (!Array.isArray(q.opts) || q.opts.length < MINO || q.opts.length > MAXO) return res.status(400).json({ error: `Each question needs ${MINO} to ${MAXO} options` });
+    const correct = Number(q.correct);
+    if (!Number.isInteger(correct) || correct < 0 || correct >= q.opts.length) return res.status(400).json({ error: 'A question has no valid correct answer' });
+
+    let qAdIds = [];
+    if (Array.isArray(q.adIds)) {
+      qAdIds = q.adIds.filter(id => typeof id === 'string' && (validSpecial.has(id) || validAdIds.has(id)));
+    } else if (typeof q.adId === 'string' && q.adId) {
+      if (validSpecial.has(q.adId) || validAdIds.has(q.adId)) {
+        qAdIds = [q.adId];
+      }
+    }
+    const qAdId = qAdIds[0] || (typeof q.adId === 'string' && (validSpecial.has(q.adId) || validAdIds.has(q.adId)) ? q.adId : '');
+    const category = validCats.has(q.category) ? q.category : 'Friends';
+
+    questions.push({
+      id: /^[a-f0-9]{6,20}$/.test(q.id || '') ? q.id : uid(),
+      category,
+      text: str(q.text, 300),
+      img: img(q.img),
+      correct,
+      opts: q.opts.map(o => ({ t: str(o.t, 80), img: img(o.img) })),
+      adId: qAdId,
+      adIds: qAdIds
+    });
+  }
+
+  if (Array.isArray(b.adLib)) {
+    const inputById = new Map();
+    for (const item of b.adLib) {
+      if (item && item.id) inputById.set(item.id, item);
+    }
+    for (const ad of d.adLib) {
+      const input = inputById.get(ad.id);
+      if (input) {
+        if (typeof input.name === 'string') ad.name = str(input.name, 40).trim() || (ad.type === 'video' ? 'Video ad' : 'Image ad');
+        ad.link = validLink(input.link);
+      }
+    }
+  }
+
+  const rawSlots = b.adSlots || {};
+  d.adSlots = {
+    top: (rawSlots.top === 'rotate' || validAdIds.has(rawSlots.top)) ? rawSlots.top : '',
+    bottom: (rawSlots.bottom === 'rotate' || validAdIds.has(rawSlots.bottom)) ? rawSlots.bottom : ''
+  };
+
+  const s = b.settings || {};
+  d.settings = { owner: str(s.owner, 30).trim() || 'Friend', num: Math.max(1, Math.min(MAX_QUIZ_NUM, parseInt(s.num) || 20)), adsOn: !!s.adsOn };
+  d.questions = questions;
+
+  store.save();
+  res.json({ ok: true, settings: d.settings, adLib: d.adLib, adSlots: d.adSlots });
+});
+app.delete('/api/admin/board/:id', requireAdmin, (req, res) => { const d = db(); d.board = d.board.filter(e => e.id !== req.params.id); store.save(); res.json({ ok: true }); });
+app.delete('/api/admin/board', requireAdmin, (req, res) => { db().board = []; store.save(); res.json({ ok: true }); });
+
+app.use('/api/admin', (req, res) => res.status(404).json({ error: 'Not found' }));
+app.use((err, req, res, next) => res.status(err.type === 'entity.too.large' ? 400 : (err.status || 500)).json({ error: err.type === 'entity.too.large' ? `File exceeds maximum allowed size of ${MAX_VIDEO_MB} MB` : 'Server error' }));
+
+db(); prepareSetup();
+app.listen(PORT, () => console.log(`Friend Quiz running at http://localhost:${PORT}   (admin: ${APP_URL}/admin/login)`));

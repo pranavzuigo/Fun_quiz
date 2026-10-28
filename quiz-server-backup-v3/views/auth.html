@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Admin access</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/style.css">
+<style>
+.box{text-align:center;padding-top:9vh}
+.box h2{margin:0 0 6px}
+.box input.name{margin-top:8px;text-align:left;font-size:15px}
+.lnk{display:inline-block;margin-top:14px;font-size:13px;color:var(--crimson);text-decoration:none}
+.msg{font-size:13px;min-height:22px;margin-top:10px}
+.err{color:#c2185b}.okm{color:#1f9d55}
+.who{background:var(--soft);border-radius:10px;padding:12px;margin:12px 0;font-size:14px}
+</style>
+</head>
+<body>
+<div class="wrap box" id="root">
+  <h2 id="title"></h2>
+  <p class="mut" id="sub" style="margin:0 0 12px"></p>
+  <div id="who" class="who hidden"></div>
+  <div id="fields"></div>
+  <div class="msg" id="msg"></div>
+  <button class="cta" id="go" style="margin-top:4px"></button>
+  <button class="cta ghost hidden" id="alt"></button>
+  <div id="links"></div>
+</div>
+<script>
+const $ = s => document.querySelector(s);
+const mode = location.pathname.replace('/admin/', '');            // login | setup | forgot | recover | confirm-email
+const token = new URLSearchParams(location.search).get('token') || '';
+if (token) history.replaceState(null, '', location.pathname);   // remove the token from the address bar
+const field = (id, type, ph, ac) => `<input class="name" id="${id}" type="${type}" placeholder="${ph}" autocomplete="${ac || 'off'}">`;
+const say = (t, ok) => { $('#msg').className = 'msg ' + (ok ? 'okm' : 'err'); $('#msg').textContent = t; };
+async function call(url, method, body) {
+  const r = await fetch(url, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+  const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || 'Something went wrong'); return j;
+}
+const back = '<a class="lnk" href="/">← Back to quiz</a>';
+const enter = fn => document.addEventListener('keydown', e => { if (e.key === 'Enter' && !$('#go').disabled) fn(); });
+
+const views = {
+  async login() {
+    $('#title').textContent = 'Admin Login'; $('#sub').textContent = 'For quiz administrators only.';
+    $('#fields').innerHTML = field('id', 'text', 'Admin username or email', 'username') + field('pw', 'password', 'Password', 'current-password');
+    $('#go').textContent = 'Login';
+    $('#links').innerHTML = '<a class="lnk" href="/admin/forgot">Forgot username or password?</a><br>' + back;
+    call('/api/admin/setup-status').then(s => { if (s.needed) $('#links').insertAdjacentHTML('afterbegin', '<a class="lnk" href="/admin/setup">First time? Set up the admin account</a><br>'); });
+    const run = async () => { say(''); try { await call('/api/admin/login', 'POST', { identifier: $('#id').value, password: $('#pw').value }); location.href = '/admin'; } catch (e) { say(e.message); } };
+    $('#go').onclick = run; enter(run);
+  },
+  async setup() {
+    $('#title').textContent = 'Create the admin account'; $('#sub').textContent = 'Use the setup code shown in the terminal where the server was started.';
+    $('#fields').innerHTML = field('code', 'text', 'Setup code') + field('user', 'text', 'Admin username', 'username') + field('mail', 'email', 'Admin email (used for recovery)', 'email') +
+      field('pw', 'password', 'Password (at least 10 characters)', 'new-password') + field('pw2', 'password', 'Confirm password', 'new-password');
+    $('#go').textContent = 'Create admin account'; $('#links').innerHTML = back;
+    const run = async () => { say('');
+      if ($('#pw').value !== $('#pw2').value) return say('Passwords do not match');
+      try { await call('/api/admin/setup', 'POST', { code: $('#code').value.trim(), username: $('#user').value.trim(), email: $('#mail').value.trim(), password: $('#pw').value }); location.href = '/admin'; } catch (e) { say(e.message); } };
+    $('#go').onclick = run; enter(run);
+  },
+  async forgot() {
+    $('#title').textContent = 'Forgot username or password?'; $('#sub').textContent = 'Enter your registered admin email. We will send a recovery link.';
+    $('#fields').innerHTML = field('mail', 'email', 'Registered admin email', 'email');
+    $('#go').textContent = 'Send recovery link'; $('#links').innerHTML = '<a class="lnk" href="/admin/login">← Back to login</a>';
+    const run = async () => { say(''); try { const r = await call('/api/admin/forgot', 'POST', { email: $('#mail').value.trim() }); say(r.message, true); $('#go').disabled = true; } catch (e) { say(e.message); } };
+    $('#go').onclick = run; enter(run);
+  },
+  async recover() {
+    $('#title').textContent = 'Recover your account';
+    $('#links').innerHTML = '<a class="lnk" href="/admin/login">← Back to login</a>';
+    try { const r = await call('/api/admin/recover/check?token=' + encodeURIComponent(token));
+      $('#who').classList.remove('hidden'); $('#who').innerHTML = 'Your admin username is <b></b>'; $('#who b').textContent = r.username;
+      $('#sub').textContent = 'Verified. You can set a new password below.';
+    } catch (e) { $('#sub').textContent = ''; say(e.message); $('#go').classList.add('hidden'); return; }
+    $('#fields').innerHTML = field('pw', 'password', 'New password (at least 10 characters)', 'new-password') + field('pw2', 'password', 'Confirm new password', 'new-password');
+    $('#go').textContent = 'Set new password';
+    $('#alt').classList.remove('hidden'); $('#alt').textContent = 'I only needed my username';
+    $('#go').onclick = async () => { say('');
+      if ($('#pw').value !== $('#pw2').value) return say('Passwords do not match');
+      try { await call('/api/admin/recover/reset', 'POST', { token, password: $('#pw').value }); say('Password changed. You can log in now.', true); $('#go').disabled = true; $('#alt').classList.add('hidden'); $('#fields').innerHTML = ''; } catch (e) { say(e.message); } };
+    $('#alt').onclick = async () => { await call('/api/admin/recover/done', 'POST', { token }); location.href = '/admin/login'; };
+  },
+  async 'confirm-email'() {
+    $('#title').textContent = 'Confirm email change'; $('#sub').textContent = 'Press the button to confirm this step.';
+    $('#go').textContent = 'Confirm'; $('#links').innerHTML = '<a class="lnk" href="/admin/login">Go to admin login</a>';
+    $('#go').onclick = async () => { say(''); try { const r = await call('/api/admin/email/confirm', 'POST', { token }); say(r.message, true); $('#go').classList.add('hidden'); } catch (e) { say(e.message); } };
+  }
+};
+(views[mode] || views.login)();
+</script>
+</body>
+</html>

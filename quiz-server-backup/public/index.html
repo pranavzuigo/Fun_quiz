@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Friend Quiz</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="player" class="wrap">
+  <div class="ad" id="adTop"></div>
+
+  <div id="sStart">
+    <div class="hero">
+      <h1>How well do you know <span class="nm owner"></span>?</h1>
+      <p><span id="nQ"></span> questions. One tap each. See where you rank on the Friendboard.</p>
+      <input class="name" id="pName" maxlength="20" placeholder="Enter your username" autocomplete="off">
+      <button class="cta" id="goBtn" disabled>Start Test</button>
+      <a id="adminLogin" href="/admin/login" style="display:inline-block;margin-top:22px;font-size:11px;color:#9a9ab0;text-decoration:none;border-bottom:1px dotted #c5c5d6">Admin Login</a>
+    </div>
+  </div>
+
+  <div id="sQuiz" class="hidden">
+    <div class="qmeta" id="qMeta"></div>
+    <div class="bar"><i id="bar"></i></div>
+    <img class="qhead hidden" id="qHead" alt="">
+    <div class="q" id="qText"></div>
+    <div class="opts" id="opts"></div>
+    <div class="hint"><span>ⓘ</span><span>Guessing <b class="owner"></b>'s answers. One tap per question. Green is the right answer.</span></div>
+  </div>
+
+  <div id="sCount" class="hidden">
+    <div class="count"><div class="spin"></div><b>Counting your score</b><div class="mut" style="font-size:13px">Checking how well you know <span class="owner"></span></div></div>
+  </div>
+
+  <div id="sRes" class="hidden res">
+    <div class="resbox">
+      <div class="ring"><svg width="84" height="84"><circle cx="42" cy="42" r="36" fill="none" stroke="#e8e8f2" stroke-width="8"/><circle id="arc" cx="42" cy="42" r="36" fill="none" stroke="#b3002d" stroke-width="8" stroke-linecap="round" stroke-dasharray="226" stroke-dashoffset="226" style="transition:stroke-dashoffset 1s"/></svg><b><span id="rN"></span><small>of <span id="rT"></span></small></b></div>
+      <h2 id="rTitle"></h2>
+      <p id="rMsg"></p>
+    </div>
+    <div class="board">
+      <div class="h"><h3>Who Knows <span class="owner"></span> Best?</h3><span id="bCount"></span></div>
+      <div id="bList"></div>
+    </div>
+  </div>
+
+  <div class="note" id="foot">Your score and name appear on their Friendboard - ranked against everyone else who took the quiz.</div>
+  <div class="adlabel">ADVERTISEMENT</div>
+  <div class="ad" id="adBottom"></div>
+</div>
+<div class="toast" id="toast"></div>
+<script src="/player.js"></script>
+</body>
+</html>
