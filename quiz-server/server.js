@@ -8,7 +8,7 @@ const store = require('./store');
 const { QUESTIONS_BANK } = require('./bank');
 const { sendMail } = require('./mailer');
 
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.PORT || 3005;
 const PROD = process.env.NODE_ENV === 'production';
 const APP_URL = (process.env.APP_URL || `http://localhost:${PORT}`).replace(/\/$/, '');
 const COOKIE_SECURE = process.env.COOKIE_SECURE === 'true' || PROD; // use HTTPS in production
@@ -46,6 +46,14 @@ function limiter(max, windowMs) {
 const loginIp = limiter(10, 15 * 60e3), loginId = limiter(5, 15 * 60e3);
 const forgotIp = limiter(5, 15 * 60e3), forgotMail = limiter(3, 60 * 60e3);
 const tokenIp = limiter(30, 15 * 60e3), setupIp = limiter(5, 15 * 60e3), reauth = limiter(5, 15 * 60e3);
+const normalizePhone = value => {
+  const raw = String(value || '').replace(/[\s()-]/g, '');
+  const digits = raw.replace(/^\+/, '');
+  if (/^\+?91[6-9]\d{9}$/.test(raw)) return `+${digits}`;
+  if (/^[6-9]\d{9}$/.test(raw)) return `+91${raw}`;
+  return raw;
+};
+const validPhone = value => /^\+91[6-9]\d{9}$/.test(normalizePhone(value));
 
 function cookie(req, name) {
   const m = (req.headers.cookie || '').split(';').map(s => s.trim()).find(s => s.startsWith(name + '='));
@@ -86,12 +94,12 @@ function requireAdmin(req, res, next) {
 
 /* ---------- one-time tokens (only the HASH is stored; single use; 30 minutes) ---------- */
 function purgeTokens() { const d = db(); d.tokens = d.tokens.filter(t => !t.used && t.exp > Date.now()); }
-function makeToken(type, adminId, payload = {}) {
+async function makeToken(type, adminId, payload = {}) {
   const d = db(); purgeTokens();
   d.tokens = d.tokens.filter(t => !(t.type === type && t.adminId === adminId)); // newest link replaces older ones
   const raw = crypto.randomBytes(32).toString('hex');
   d.tokens.push({ id: uid(), type, adminId, hash: sha(raw), payload, exp: Date.now() + TOKEN_MIN * 60e3, used: false });
-  store.save();
+  await store.save();
   return raw;
 }
 function findToken(raw, types) {
@@ -99,7 +107,7 @@ function findToken(raw, types) {
   const h = sha(raw);
   return db().tokens.find(t => safeEq(t.hash, h) && !t.used && t.exp > Date.now() && types.includes(t.type)) || null;
 }
-const useToken = t => { t.used = true; purgeTokens(); store.save(); };
+const useToken = async t => { t.used = true; purgeTokens(); await store.save(); };
 const mail = (to, subject, text) => sendMail({ to, subject, text }).catch(e => console.error('[mail] failed:', e.message));
 
 /* ---------- first admin: setup code known only to whoever runs the server ---------- */
@@ -118,6 +126,14 @@ function prepareSetup() {
 
 /* ================= app ================= */
 const app = express();
+// Express 4 does not forward rejected async route promises unless wrapped.
+for (const method of ['get','post','put','patch','delete']) {
+  const register = app[method].bind(app);
+  app[method] = (...args) => register(...args.map(handler => {
+    if (typeof handler !== 'function' || handler.constructor.name !== 'AsyncFunction') return handler;
+    return (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
+  }));
+}
 app.disable('x-powered-by');
 if (process.env.TRUST_PROXY) app.set('trust proxy', process.env.TRUST_PROXY === 'true' ? 1 : process.env.TRUST_PROXY);
 app.use(express.json({ limit: '30mb' }));
@@ -157,9 +173,16 @@ app.get('/api/quiz', (req, res) => {
   } else {
     if (availableQuizzes.length === 0) return res.status(404).json({ error: 'No quiz is available right now' });
     if (availableQuizzes.length > 1) {
+      const adsOnQuizList = d.settings.adsOnQuizList !== false;
+      const showListAds = !!d.settings.adsOn && adsOnQuizList;
       return res.json({
         multiple: true,
         owner: d.settings.owner,
+        adsOn: showListAds,
+        adLib: showListAds
+          ? d.adLib.map(a => ({ id: a.id, type: a.type, src: a.src, link: a.link, name: a.name }))
+          : [],
+        adSlots: showListAds ? d.adSlots : { top: '', bottom: '' },
         quizzes: availableQuizzes.map(q => ({
           id: q.id,
           title: q.title,
@@ -176,6 +199,11 @@ app.get('/api/quiz', (req, res) => {
   const pool = targetQuiz.questions || [];
   const count = Math.min(n, pool.length);
   const adsOn = !!d.settings.adsOn;
+  const quizAdSlots = targetQuiz.adSlots || {};
+  const adSlots = {
+    top: quizAdSlots.top === undefined || quizAdSlots.top === 'inherit' ? d.adSlots.top : quizAdSlots.top,
+    bottom: quizAdSlots.bottom === undefined || quizAdSlots.bottom === 'inherit' ? d.adSlots.bottom : quizAdSlots.bottom
+  };
   const catMap = new Map((d.categories || []).map(c => [c.id, c.name]));
 
   res.json({
@@ -183,9 +211,11 @@ app.get('/api/quiz', (req, res) => {
     title: targetQuiz.title,
     slug: targetQuiz.slug,
     owner: d.settings.owner,
+    companyName: str(targetQuiz.companyName, 60).trim(),
+    companyLogo: companyLogoPath(targetQuiz.companyLogo),
     adsOn,
     adLib: adsOn ? d.adLib.map(a => ({ id: a.id, type: a.type, src: a.src, link: a.link, name: a.name })) : [],
-    adSlots: adsOn ? d.adSlots : { top: '', bottom: '' },
+    adSlots: adsOn ? adSlots : { top: '', bottom: '' },
     questions: pool.slice(0, count).map(q => ({
       id: q.id,
       category: (q.categoryId && catMap.get(q.categoryId)) || q.category || 'Friends',
@@ -199,37 +229,173 @@ app.get('/api/quiz', (req, res) => {
 });
 // A username is just a label, NOT proof of identity. Two people can use the same name, so each
 // result has its own id and same names are shown as "Name", "Name (2)" ...
-function boardOut() {
-  const sorted = [...db().board].sort((a, b) => b.s / b.t - a.s / a.t || b.s - a.s);
+function boardOut(quizId = null, includePhone = false) {
+  const d = db();
+  const entries = quizId === null
+    ? d.board
+    : d.board.filter(e => e.quizId === quizId);
+  const sorted = [...entries].sort((a, b) => b.s / b.t - a.s / a.t || b.s - a.s);
   const seen = {};
-  return sorted.map(e => { const k = e.n.toLowerCase(); seen[k] = (seen[k] || 0) + 1; return { id: e.id, n: seen[k] > 1 ? `${e.n} (${seen[k]})` : e.n, s: e.s, t: e.t }; });
+  return sorted.map(e => {
+    const k = (e.n || '').toLowerCase();
+    seen[k] = (seen[k] || 0) + 1;
+    return {
+      id: e.id,
+      submissionId: e.submissionId || null,
+      quizId: e.quizId || null,
+      n: seen[k] > 1 ? `${e.n} (${seen[k]})` : e.n,
+      ...(includePhone ? { phone: e.phone || null } : {}),
+      s: e.s,
+      t: e.t,
+      submittedAt: e.submittedAt || null,
+      answers: e.answers || []
+    };
+  });
 }
-app.get('/api/board', (req, res) => res.json(boardOut()));
+app.get('/api/board', (req, res) => {
+  const slug = typeof req.query.slug === 'string' ? req.query.slug.trim().toLowerCase() : '';
+  const quiz = slug ? (db().quizzes || []).find(q => q.slug === slug && q.available) : null;
+  if (slug && !quiz) return res.status(404).json({ error: 'Quiz not found or not currently available' });
+  res.json(quiz ? boardOut(quiz.id) : boardOut());
+});
+
+app.get('/api/admin/quizzes/:id/results', requireAdmin, (req, res) => {
+  const d = db();
+  const quiz = (d.quizzes || []).find(q => q.id === req.params.id);
+  if (!quiz) return res.status(404).json({ error: 'Quiz not found' });
+  const questionMap = new Map((quiz.questions || []).map(q => [q.id, q]));
+  const submissions = d.board
+    .filter(e => e.quizId === quiz.id)
+    .map(e => ({
+      id: e.id,
+      submissionId: e.submissionId || null,
+      participant: e.n,
+      phone: e.phone || null,
+      score: e.s,
+      total: e.t,
+      submittedAt: e.submittedAt || null,
+      answers: (e.answers || []).map(a => {
+        const q = questionMap.get(a.qid);
+        return {
+          qid: a.qid,
+          question: a.question || (q ? q.text : a.qid),
+          answer: a.answer || '',
+          correctAnswer: a.correctAnswer || (q?.opts?.[q.correct]?.t || ''),
+          correct: !!a.correct
+        };
+      })
+    }))
+    .reverse();
+  res.json({ quizId: quiz.id, quizTitle: quiz.title, participants: submissions.length, submissions });
+});
+
+app.delete('/api/admin/quizzes/:id/results/:subId', requireAdmin, async (req, res) => {
+  const d = db();
+  d.board = d.board.filter(e => !(e.id === req.params.subId || e.submissionId === req.params.subId));
+  await store.save();
+  res.json({ ok: true });
+});
 
 const plays = new Map();
 setInterval(() => { const cut = Date.now() - 3600000; for (const [k, p] of plays) if (p.t < cut) plays.delete(k); }, 600000).unref();
+const submissionRetries = new Map();
+const retryWaits = new Map();
+
+let submissionLock = Promise.resolve();
+async function persistSubmission(entry) {
+  let unlock;
+  const prior = submissionLock;
+  submissionLock = new Promise(resolve => { unlock = resolve; });
+  await prior;
+  try {
+  const d = db();
+  const alreadySaved = d.board.find(item => (entry.submissionId && item.submissionId === entry.submissionId) || (entry.playId && item.playId === entry.playId));
+  if (alreadySaved) return alreadySaved;
+
+  let pendingIndex = d.pendingSubmissions.findIndex(item => item.submissionId === entry.submissionId);
+  if (pendingIndex < 0) {
+    d.pendingSubmissions.push(entry);
+    try { await store.save(); }
+    catch (error) {
+      d.pendingSubmissions.pop();
+      console.error('[submission journal write failed]', error.message);
+      return null;
+    }
+    pendingIndex = d.pendingSubmissions.findIndex(item => item.submissionId === entry.submissionId);
+  }
+
+  const pendingEntry = d.pendingSubmissions[pendingIndex];
+  d.board.push(pendingEntry);
+  const evicted = d.board.length > 1000 ? d.board.shift() : null;
+  d.pendingSubmissions.splice(pendingIndex, 1);
+  try { await store.save(); }
+  catch (error) {
+    d.board.pop();
+    if (evicted) d.board.unshift(evicted);
+    d.pendingSubmissions.splice(pendingIndex, 0, pendingEntry);
+    console.error('[submission commit failed]', error.message);
+    return null;
+  }
+  return pendingEntry;
+  } finally {
+    unlock();
+  }
+}
+
+function submissionResult(entry) {
+  return {
+    saved: true,
+    submissionId: entry.submissionId,
+    quizId: entry.quizId,
+    me: entry.id,
+    score: entry.s,
+    total: entry.t,
+    board: boardOut(entry.quizId)
+  };
+}
+
+function scheduleSubmissionRetry(entry, delay = 1000) {
+  if (submissionRetries.has(entry.submissionId)) return;
+  const timer = setTimeout(async () => {
+    submissionRetries.delete(entry.submissionId);
+    const saved = await persistSubmission(entry);
+    if (saved) {
+      retryWaits.delete(entry.submissionId);
+      const play = plays.get(entry.playId);
+      if (play) { play.done = true; play.result = submissionResult(saved); }
+      console.info(`[submission saved] id=${saved.submissionId} quizId=${saved.quizId} file=${store.FILE}`);
+      return;
+    }
+    const nextDelay = Math.min((retryWaits.get(entry.submissionId) || delay) * 2, 30000);
+    retryWaits.set(entry.submissionId, nextDelay);
+    scheduleSubmissionRetry(entry, nextDelay);
+  }, delay);
+  timer.unref();
+  submissionRetries.set(entry.submissionId, timer);
+}
+
+function recoverPendingSubmissions() {
+  for (const entry of db().pendingSubmissions) scheduleSubmissionRetry(entry, 100);
+}
 app.post('/api/start', (req, res) => {
   const name = String(req.body.name || '').replace(/\s+/g, ' ').trim().slice(0, 20);
   if (!name) return res.status(400).json({ error: 'Username required' });
-  const slug = typeof req.body.slug === 'string' ? req.body.slug.trim().toLowerCase() : '';
+  const quizId = typeof req.body.quizId === 'string' ? req.body.quizId.trim() : '';
+  if (!quizId) return res.status(400).json({ error: 'Quiz ID required' });
 
   const d = db();
-  const availableQuizzes = (d.quizzes || []).filter(q => q.available && Array.isArray(q.questions) && q.questions.length > 0);
-
-  let targetQuiz = null;
-  if (slug) {
-    targetQuiz = availableQuizzes.find(q => q.slug === slug);
-    if (!targetQuiz) return res.status(404).json({ error: 'Quiz not found or not currently available' });
-  } else {
-    if (availableQuizzes.length === 0) return res.status(404).json({ error: 'No quiz is available right now' });
-    targetQuiz = availableQuizzes[0];
-  }
+  const targetQuiz = (d.quizzes || []).find(q => q.id === quizId && q.available && Array.isArray(q.questions) && q.questions.length > 0);
+  if (!targetQuiz) return res.status(404).json({ error: 'Quiz not found or not currently available' });
 
   const n = Math.max(1, Math.min(MAX_QUIZ_NUM, parseInt(targetQuiz.num) || 20));
   const pool = targetQuiz.questions || [];
   if (pool.length === 0) return res.status(400).json({ error: 'This quiz has no questions' });
 
+  const phone = normalizePhone(req.body.phone);
+  if (!validPhone(phone)) return res.status(400).json({ error: 'Enter a valid 10-digit Indian mobile number, with or without +91.' });
+
   const playId = crypto.randomBytes(12).toString('hex');
+  const submissionId = crypto.randomBytes(24).toString('hex');
   const adsOn = !!d.settings.adsOn;
   const catMap = new Map((d.categories || []).map(c => [c.id, c.name]));
 
@@ -278,17 +444,21 @@ app.post('/api/start', (req, res) => {
 
   plays.set(playId, {
     name,
+    phone,
     quizId: targetQuiz.id,
+    submissionId,
     qids: baseQuestions.map(q => q.id),
     correctMap,
+    optionsByQid: Object.fromEntries(playerQuestions.map(q => [q.id, q.opts.map(o => o.t)])),
+    answers: [],
     answered: new Set(),
     score: 0,
     done: false,
     t: Date.now()
   });
-
-  res.json({ playId, title: targetQuiz.title, questions: playerQuestions });
+  res.json({ playId, submissionId, quizId: targetQuiz.id, title: targetQuiz.title, questions: playerQuestions });
 });
+
 app.post('/api/exit', (req, res) => {
   const playId = req.body && req.body.playId;
   if (playId && plays.has(playId)) {
@@ -303,27 +473,84 @@ app.post('/api/answer', (req, res) => {
   const p = plays.get(req.body.playId);
   if (!p || p.done) return res.status(400).json({ error: 'Invalid play' });
   const d = db();
-  const quiz = (d.quizzes || []).find(qz => qz.id === p.quizId) || d.quizzes[0];
-  const q = (quiz?.questions || []).find(x => x.id === req.body.qid) || (d.questions || []).find(x => x.id === req.body.qid);
+  const quiz = (d.quizzes || []).find(qz => qz.id === p.quizId);
+  if (!quiz) return res.status(400).json({ error: 'Quiz no longer exists' });
+  const q = (quiz.questions || []).find(x => x.id === req.body.qid);
   if (!q || !p.qids.includes(q.id) || p.answered.has(q.id)) return res.status(400).json({ error: 'Invalid question' });
-  p.answered.add(q.id);
   const expectedCorrect = (p.correctMap && p.correctMap[q.id] !== undefined) ? p.correctMap[q.id] : q.correct;
-  if (Number(req.body.choice) === expectedCorrect) p.score++;
+  const choice = Number(req.body.choice);
+  if (!Number.isInteger(choice) || choice < 0 || choice >= (p.optionsByQid[q.id] || []).length) return res.status(400).json({ error: 'Invalid answer' });
+  p.answered.add(q.id);
+  const correct = choice === expectedCorrect;
+  if (correct) p.score++;
+  p.answers.push({ qid: q.id, choice, correct });
   res.json({ correctIndex: expectedCorrect });
 });
-app.post('/api/finish', (req, res) => {
-  const p = plays.get(req.body.playId);
-  if (!p || p.done) return res.status(400).json({ error: 'Invalid play' });
+app.post('/api/finish', async (req, res) => {
+  const body = req.body || {};
+  const d = db();
+  const quizId = typeof body.quizId === 'string' ? body.quizId.trim() : '';
+  const suppliedId = typeof body.submissionId === 'string' ? body.submissionId : '';
+  if (!quizId) return res.status(400).json({ error: 'Quiz ID required' });
+  if (!suppliedId) return res.status(400).json({ error: 'Submission ID required' });
+  const savedEntry = suppliedId && d.board.find(entry => entry.submissionId === suppliedId);
+  if (savedEntry) {
+    if (savedEntry.quizId !== quizId) return res.status(400).json({ error: 'Submission belongs to a different quiz' });
+    return res.json(submissionResult(savedEntry));
+  }
+
+  const pendingEntry = suppliedId && d.pendingSubmissions.find(entry => entry.submissionId === suppliedId);
+  if (pendingEntry) {
+    if (pendingEntry.quizId !== quizId) return res.status(400).json({ error: 'Submission belongs to a different quiz' });
+    const committed = await persistSubmission(pendingEntry);
+    if (committed) return res.json(submissionResult(committed));
+    scheduleSubmissionRetry(pendingEntry);
+    return res.status(503).json({ error: 'Result is still saving. Automatic retry is in progress.' });
+  }
+
+  const p = plays.get(body.playId);
+  if (!p) return res.status(400).json({ error: 'Invalid play' });
+  if (suppliedId !== p.submissionId) return res.status(400).json({ error: 'Invalid submission ID' });
+  if (quizId !== p.quizId) return res.status(400).json({ error: 'Submission belongs to a different quiz' });
+  if (p.done && p.result) return res.json(p.result);
+  if (p.done || p.answered.size !== p.qids.length) return res.status(400).json({ error: 'Answer every question before submitting' });
+  const quiz = (d.quizzes || []).find(q => q.id === p.quizId);
+  if (!quiz) { plays.delete(body.playId); return res.status(400).json({ error: 'Quiz no longer exists' }); }
+  const questions = new Map((quiz.questions || []).map(q => [q.id, q]));
+  const entry = {
+    id: uid(),
+    submissionId: p.submissionId || uid(),
+    playId: body.playId,
+    quizId: quiz.id,
+    n: p.name,
+    phone: p.phone || null,
+    s: p.score,
+    t: p.qids.length,
+    submittedAt: new Date().toISOString(),
+    answers: (p.answers || []).map(a => {
+      const question = questions.get(a.qid);
+      return {
+        qid: a.qid,
+        question: question ? question.text : a.qid,
+        answer: (p.optionsByQid[a.qid] || [])[a.choice] || '',
+        correctAnswer: question?.opts?.[question.correct]?.t || '',
+        correct: !!a.correct
+      };
+    })
+  };
+  const committed = await persistSubmission(entry);
+  if (!committed) {
+    scheduleSubmissionRetry(entry);
+    return res.status(503).json({ error: 'Result is still saving. Automatic retry is in progress.' });
+  }
   p.done = true;
-  const d = db(), entry = { id: uid(), n: p.name, s: p.score, t: p.qids.length };
-  d.board.push(entry); if (d.board.length > 1000) d.board.shift();
-  store.save(); plays.delete(req.body.playId);
-  const board = boardOut();
-  res.json({ me: entry.id, score: entry.s, total: entry.t, board });
+  p.result = submissionResult(committed);
+  console.info(`[submission saved] id=${entry.submissionId} quizId=${quiz.id} name=${entry.n} score=${entry.s}/${entry.t}`);
+  res.json(p.result);
 });
 
 /* ================= admin accounts ================= */
-const ip = req => req.ip || req.socket.remoteAddress || 'x';
+const ip = req => req.ip || (req.socket && req.socket.remoteAddress) || (req.connection && req.connection.remoteAddress) || 'x';
 const GENERIC_BAD = 'Invalid username/email or password';
 
 app.get('/api/admin/setup-status', (req, res) => res.json({ needed: db().admins.length === 0 }));
@@ -340,30 +567,35 @@ app.post('/api/admin/setup', async (req, res) => {
   const pp = passwordProblem(password, username); if (pp) return res.status(400).json({ error: pp });
   const admin = { id: uid(), username: String(username), email: normEmail(email), passwordHash: await hashPw(password),
     role: 'admin', status: 'active', createdAt: new Date().toISOString(), passwordChangedAt: null, lastLoginAt: null };
-  d.admins.push(admin); store.save(); store.audit('admin_created', admin.id);
+  if (d.admins.length || !SETUP_CODE) return res.status(403).json({ error: 'Setup is closed' });
+  d.admins.push(admin); await store.save(); await store.audit('admin_created', admin.id);
   SETUP_CODE = null; // first-admin setup is now closed for good
   startSession(res, admin.id); res.json({ ok: true });
 });
 
 app.post('/api/admin/login', async (req, res) => {
   const id = String(req.body.identifier || '').trim().toLowerCase().slice(0, 100), pw = String(req.body.password || '').slice(0, 200);
-  if (loginIp.blocked(ip(req)) || loginId.blocked(id)) return res.status(429).json({ error: 'Too many attempts. Wait 15 minutes.' });
-  loginIp.hit(ip(req)); loginId.hit(id);
+  if (PROD && (loginIp.blocked(ip(req)) || loginId.blocked(id))) return res.status(429).json({ error: 'Too many attempts. Wait 15 minutes.' });
+  if (PROD) { loginIp.hit(ip(req)); loginId.hit(id); }
   const a = db().admins.find(x => x.username.toLowerCase() === id || x.email === id);
   const ok = await bcrypt.compare(pw, a ? a.passwordHash : DUMMY_HASH);
-  if (!a || !ok || a.status !== 'active' || a.role !== 'admin') { if (a) store.audit('login_failed', a.id); return res.status(401).json({ error: GENERIC_BAD }); }
-  loginIp.clear(ip(req)); loginId.clear(id);
-  a.lastLoginAt = new Date().toISOString(); store.save(); store.audit('login', a.id);
+  if (!a || !ok || a.status !== 'active' || a.role !== 'admin') { if (a) await store.audit('login_failed', a.id); return res.status(401).json({ error: GENERIC_BAD }); }
+  if (PROD) { loginIp.clear(ip(req)); loginId.clear(id); }
+  a.lastLoginAt = new Date().toISOString();
+  const d = db();
+  d.audit.push({ t: new Date().toISOString(), event: 'login', adminId: a.id, note: '' });
+  if (d.audit.length > 500) d.audit.splice(0, d.audit.length - 500);
+  await store.save();
   startSession(res, a.id); res.json({ ok: true });
 });
-app.post('/api/admin/logout', requireAdmin, (req, res) => {
-  sessions.delete(req.sess.key); res.clearCookie('fq_sid', { path: '/' }); store.audit('logout', req.admin.id); res.json({ ok: true });
+app.post('/api/admin/logout', requireAdmin, async (req, res) => {
+  sessions.delete(req.sess.key); res.clearCookie('fq_sid', { path: '/' }); await store.audit('logout', req.admin.id); res.json({ ok: true });
 });
 app.get('/api/admin/me', requireAdmin, (req, res) =>
   res.json({ username: req.admin.username, email: maskEmail(req.admin.email), csrf: req.sess.s.csrf }));
 
 /* ----- forgot username / password (never reveals whether an email has an account) ----- */
-app.post('/api/admin/forgot', (req, res) => {
+app.post('/api/admin/forgot', async (req, res) => {
   const reply = () => res.json({ ok: true, message: 'If that email belongs to an admin account, a recovery link has been sent.' });
   if (forgotIp.blocked(ip(req))) return reply();
   forgotIp.hit(ip(req));
@@ -372,8 +604,8 @@ app.post('/api/admin/forgot', (req, res) => {
   forgotMail.hit(email);
   const a = db().admins.find(x => x.email === email && x.status === 'active');
   if (a) {
-    const raw = makeToken('recover', a.id);
-    store.audit('recovery_requested', a.id);
+    const raw = await makeToken('recover', a.id);
+    await store.audit('recovery_requested', a.id);
     mail(a.email, 'Quiz admin account recovery',
       `Someone asked to recover the admin account for this quiz.\n\nOpen this link within ${TOKEN_MIN} minutes to see your username and set a new password:\n${APP_URL}/admin/recover?token=${raw}\n\nThe link works once. If this was not you, ignore this email: nothing has changed.`);
   }
@@ -395,13 +627,16 @@ app.post('/api/admin/recover/reset', async (req, res) => {
   const a = t && db().admins.find(x => x.id === t.adminId && x.status === 'active');
   if (!a) return res.status(400).json({ error: 'This link is invalid or has expired' });
   const pp = passwordProblem(req.body.password, a.username); if (pp) return res.status(400).json({ error: pp });
-  a.passwordHash = await hashPw(req.body.password); a.passwordChangedAt = new Date().toISOString();
-  useToken(t); endSessions(a.id); store.audit('password_reset', a.id);
+  const nextHash = await hashPw(req.body.password);
+  // A second reset may have consumed the same token while bcrypt was running.
+  if (t.used || t.exp <= Date.now()) return res.status(400).json({ error: 'This link is invalid or has expired' });
+  a.passwordHash = nextHash; a.passwordChangedAt = new Date().toISOString();
+  await useToken(t); endSessions(a.id); await store.audit('password_reset', a.id);
   mail(a.email, 'Your quiz admin password was changed', 'Your admin password was just changed using a recovery link. If this was not you, contact your support team immediately.');
   res.json({ ok: true });
 });
-app.post('/api/admin/recover/done', (req, res) => { // "I only needed my username"
-  const t = findToken(req.body.token, ['recover']); if (t) useToken(t); res.json({ ok: true });
+app.post('/api/admin/recover/done', async (req, res) => { // "I only needed my username"
+  const t = findToken(req.body.token, ['recover']); if (t) await useToken(t); res.json({ ok: true });
 });
 
 /* ----- change password / email (admin must be logged in) ----- */
@@ -412,7 +647,7 @@ app.post('/api/admin/password', requireAdmin, async (req, res) => {
   if (!await bcrypt.compare(String(req.body.current || ''), a.passwordHash)) return res.status(401).json({ error: 'Current password is wrong' });
   const pp = passwordProblem(req.body.next, a.username); if (pp) return res.status(400).json({ error: pp });
   a.passwordHash = await hashPw(req.body.next); a.passwordChangedAt = new Date().toISOString();
-  store.save(); endSessions(a.id, req.sess.key); store.audit('password_changed', a.id); reauth.clear(a.id);
+  await store.save(); endSessions(a.id, req.sess.key); await store.audit('password_changed', a.id); reauth.clear(a.id);
   mail(a.email, 'Your quiz admin password was changed', 'Your admin password was just changed from the settings page. If this was not you, contact your support team immediately.');
   res.json({ ok: true });
 });
@@ -427,30 +662,30 @@ app.post('/api/admin/email/request', requireAdmin, async (req, res) => {
   if (!EMAIL_RE.test(ne)) return res.status(400).json({ error: 'Enter a valid email' });
   if (ne === a.email) return res.status(400).json({ error: 'That is already your email' });
   if (db().admins.some(x => x.id !== a.id && x.email === ne)) return res.status(400).json({ error: 'That email cannot be used' });
-  const raw = makeToken('email_old', a.id, { newEmail: ne });
-  store.audit('email_change_requested', a.id);
+  const raw = await makeToken('email_old', a.id, { newEmail: ne });
+  await store.audit('email_change_requested', a.id);
   mail(a.email, 'Approve changing your quiz admin email',
     `A request was made to change the admin email on this quiz.\n\nIf it was you, approve it within ${TOKEN_MIN} minutes:\n${APP_URL}/admin/confirm-email?token=${raw}\n\nWe will then send a second link to the NEW address. If it was not you, ignore this email and change your password.`);
   res.json({ ok: true, message: 'Check your current email and approve the change.' });
 });
 // Step 2 (link from the old email) and step 3 (link from the new email).
-app.post('/api/admin/email/confirm', (req, res) => {
+app.post('/api/admin/email/confirm', async (req, res) => {
   if (tokenIp.blocked(ip(req))) return res.status(429).json({ error: 'Too many attempts' });
   tokenIp.hit(ip(req));
   const t = findToken(req.body.token, ['email_old', 'email_new']);
   const a = t && db().admins.find(x => x.id === t.adminId && x.status === 'active');
   if (!a) return res.status(400).json({ error: 'This link is invalid or has expired' });
   const ne = t.payload.newEmail;
-  if (db().admins.some(x => x.id !== a.id && x.email === ne)) { useToken(t); return res.status(400).json({ error: 'That email cannot be used' }); }
+  if (db().admins.some(x => x.id !== a.id && x.email === ne)) { await useToken(t); return res.status(400).json({ error: 'That email cannot be used' }); }
   if (t.type === 'email_old') {
-    useToken(t);
-    const raw = makeToken('email_new', a.id, { newEmail: ne, oldEmail: a.email });
+    await useToken(t);
+    const raw = await makeToken('email_new', a.id, { newEmail: ne, oldEmail: a.email });
     mail(ne, 'Confirm your new quiz admin email',
       `Confirm that this address should become the admin email for the quiz:\n${APP_URL}/admin/confirm-email?token=${raw}\n\nThe link works once and expires in ${TOKEN_MIN} minutes.`);
     return res.json({ ok: true, step: 'old', message: 'Approved. Now open the link we sent to your NEW email to finish.' });
   }
   const oldEmail = a.email;
-  a.email = ne; useToken(t); store.save(); store.audit('email_changed', a.id);
+  a.email = ne; await useToken(t); await store.save(); await store.audit('email_changed', a.id);
   mail(oldEmail, 'Your quiz admin email was changed', 'The admin email for this quiz was changed to a new address. If this was not you, contact your support team immediately.');
   res.json({ ok: true, step: 'new', message: 'Your admin email has been updated.' });
 });
@@ -527,6 +762,15 @@ function validLink(v) {
   return '';
 }
 
+const companyLogoPath = value => typeof value === 'string' && /^\/uploads\/company-[a-f0-9]{24}\.(png|jpg|webp|gif|bmp|avif)$/.test(value) ? value : '';
+
+function removeUnusedCompanyLogo(src) {
+  const logo = companyLogoPath(src);
+  if (!logo || db().quizzes.some(q => q.companyLogo === logo)) return;
+  try { fs.unlinkSync(path.join(store.UPLOAD_DIR, path.basename(logo))); }
+  catch (error) { if (error.code !== 'ENOENT') console.error('[company logo] failed to remove old file:', error.message); }
+}
+
 const img = v => (typeof v === 'string' && (v === '' || /^data:image\/(png|jpe?g|webp|gif);base64,/.test(v))) ? v : '';
 const str = (v, n) => String(v ?? '').slice(0, n);
 
@@ -535,10 +779,10 @@ app.post(
   '/api/admin/ads/upload',
   requireAdmin,
   express.raw({ type: () => true, limit: '100mb' }),
-  (req, res) => {
+  async (req, res) => {
     const d = db();
-    if (d.adLib.length >= 30) {
-      return res.status(400).json({ error: 'Library limit reached (maximum 30 ads)' });
+    if (d.adLib.length >= 100) {
+      return res.status(400).json({ error: 'Library limit reached (maximum 100 ads)' });
     }
 
     const buf = req.body;
@@ -597,27 +841,23 @@ app.post(
       size: buf.length
     };
     d.adLib.push(ad);
-    store.save();
+    try { await store.save(); }
+    catch (error) {
+      d.adLib = d.adLib.filter(item => item.id !== ad.id);
+      try { fs.unlinkSync(fpath); } catch {}
+      console.error('[ads] failed to persist ad metadata:', error.message);
+      return res.status(500).json({ error: 'Could not save ad details' });
+    }
     res.json({ ok: true, ad });
   }
 );
 
-app.delete('/api/admin/ads/:id', requireAdmin, (req, res) => {
+app.delete('/api/admin/ads/:id', requireAdmin, async (req, res) => {
   const d = db();
   const id = String(req.params.id || '');
   const idx = d.adLib.findIndex(a => a.id === id);
   if (idx === -1) return res.status(404).json({ error: 'Ad not found' });
   const [ad] = d.adLib.splice(idx, 1);
-
-  if (ad.src && ad.src.startsWith('/uploads/')) {
-    const filename = path.basename(ad.src);
-    const filepath = path.join(store.UPLOAD_DIR, filename);
-    try {
-      if (fs.existsSync(filepath)) fs.unlinkSync(filepath);
-    } catch (e) {
-      console.error('[ads] failed to delete file:', e.message);
-    }
-  }
 
   if (d.adSlots.top === id) d.adSlots.top = '';
   if (d.adSlots.bottom === id) d.adSlots.bottom = '';
@@ -629,7 +869,174 @@ app.delete('/api/admin/ads/:id', requireAdmin, (req, res) => {
     if (q.adId === id) q.adId = q.adIds ? (q.adIds[0] || '') : '';
   }
 
-  store.save();
+  await store.save();
+  if (ad.src && ad.src.startsWith('/uploads/')) {
+    const filename = path.basename(ad.src);
+    const filepath = path.join(store.UPLOAD_DIR, filename);
+    try { if (fs.existsSync(filepath)) fs.unlinkSync(filepath); }
+    catch (e) { console.error('[ads] failed to delete file:', e.message); }
+  }
+  res.json({ ok: true });
+});
+
+app.put('/api/admin/ad-placement', requireAdmin, async (req, res) => {
+  const d = db();
+  const validAdIds = new Set(d.adLib.map(ad => ad.id));
+  const normalizeSlot = value => {
+    const slot = value === undefined ? '' : String(value);
+    return slot === '' || slot === 'rotate' || validAdIds.has(slot) ? slot : null;
+  };
+  const top = normalizeSlot(req.body?.top);
+  const bottom = normalizeSlot(req.body?.bottom);
+  if (top === null || bottom === null || typeof req.body?.adsOn !== 'boolean' || typeof req.body?.adsOnQuizList !== 'boolean') {
+    return res.status(400).json({ error: 'Choose valid banner settings.' });
+  }
+
+  const previous = {
+    adsOn: d.settings.adsOn,
+    adsOnQuizList: d.settings.adsOnQuizList,
+    adSlots: { ...(d.adSlots || {}) }
+  };
+  d.settings.adsOn = req.body.adsOn;
+  d.settings.adsOnQuizList = req.body.adsOnQuizList;
+  d.adSlots = { top, bottom };
+  try { await store.save(); }
+  catch (error) {
+    d.settings.adsOn = previous.adsOn;
+    d.settings.adsOnQuizList = previous.adsOnQuizList;
+    d.adSlots = previous.adSlots;
+    console.error('[ad placement] failed to save:', error.message);
+    return res.status(500).json({ error: 'Could not save ad placement settings.' });
+  }
+  res.json({ ok: true, settings: { adsOn: d.settings.adsOn, adsOnQuizList: d.settings.adsOnQuizList }, adSlots: d.adSlots });
+});
+
+app.put('/api/admin/quizzes/:id/ad-slots', requireAdmin, async (req, res) => {
+  const d = db();
+  const quiz = (d.quizzes || []).find(q => q.id === req.params.id);
+  if (!quiz) return res.status(404).json({ error: 'Quiz not found' });
+  const validAdIds = new Set(d.adLib.map(ad => ad.id));
+  const normalizeSlot = value => {
+    const slot = value === undefined ? 'inherit' : String(value);
+    return slot === 'inherit' || slot === 'none' || slot === 'rotate' || validAdIds.has(slot) ? slot : null;
+  };
+  const top = normalizeSlot(req.body?.top);
+  const bottom = normalizeSlot(req.body?.bottom);
+  if (top === null || bottom === null) return res.status(400).json({ error: 'Choose a valid banner ad' });
+
+  const previousSlots = quiz.adSlots;
+  quiz.adSlots = { top, bottom };
+  try { await store.save(); }
+  catch (error) {
+    quiz.adSlots = previousSlots;
+    console.error('[quiz ad slots] failed to save:', error.message);
+    return res.status(500).json({ error: 'Could not save quiz banner settings' });
+  }
+  res.json({ ok: true, adSlots: quiz.adSlots });
+});
+
+app.put('/api/admin/question-ad-slots', requireAdmin, async (req, res) => {
+  const d = db();
+  const requested = req.body?.questions;
+  if (!Array.isArray(requested) || requested.length < 1 || requested.length > MAXQ) {
+    return res.status(400).json({ error: 'Choose at least one question ad change to apply.' });
+  }
+  const validSelectors = new Set(['', 'none', 'rotate', 'default_top', 'default_bottom', ...d.adLib.map(ad => ad.id)]);
+  const updates = new Map();
+  for (const item of requested) {
+    if (!item || typeof item.id !== 'string' || updates.has(item.id) || !Array.isArray(item.adIds) || item.adIds.length !== 2) {
+      return res.status(400).json({ error: 'Invalid question ad settings.' });
+    }
+    if (!item.adIds.every(selector => typeof selector === 'string' && validSelectors.has(selector))) {
+      return res.status(400).json({ error: 'Choose valid ads for each question.' });
+    }
+    if (!d.questions.some(question => question.id === item.id)) {
+      return res.status(400).json({ error: 'Save new questions before applying their ad settings.' });
+    }
+    updates.set(item.id, item.adIds);
+  }
+
+  const changedQuestions = d.questions.filter(question => updates.has(question.id));
+  const previous = changedQuestions.map(question => ({ id: question.id, adIds: [...(question.adIds || [])], adId: question.adId }));
+  for (const question of changedQuestions) {
+    question.adIds = [...updates.get(question.id)];
+    question.adId = question.adIds[0] || '';
+  }
+  try { await store.save(); }
+  catch (error) {
+    const prior = new Map(previous.map(question => [question.id, question]));
+    for (const question of changedQuestions) {
+      const saved = prior.get(question.id);
+      question.adIds = saved.adIds;
+      question.adId = saved.adId;
+    }
+    console.error('[question ads] failed to save:', error.message);
+    return res.status(500).json({ error: 'Could not save question ad settings.' });
+  }
+  res.json({ ok: true });
+});
+
+app.put('/api/admin/quizzes/:id/company-name', requireAdmin, async (req, res) => {
+  const quiz = db().quizzes.find(q => q.id === req.params.id);
+  if (!quiz) return res.status(404).json({ error: 'Quiz not found' });
+  if (typeof req.body?.companyName !== 'string' || req.body.companyName.length > 60) {
+    return res.status(400).json({ error: 'Company name must be 60 characters or fewer' });
+  }
+  quiz.companyName = req.body.companyName.trim();
+  try { await store.save(); }
+  catch (error) {
+    console.error('[company name] failed to save:', error.message);
+    return res.status(500).json({ error: 'Could not save company name' });
+  }
+  res.json({ ok: true, companyName: quiz.companyName });
+});
+
+app.post('/api/admin/quizzes/:id/company-logo', requireAdmin, express.raw({ type: () => true, limit: MAX_IMAGE_BYTES + 1 }), async (req, res) => {
+  const quiz = db().quizzes.find(q => q.id === req.params.id);
+  if (!quiz) return res.status(404).json({ error: 'Quiz not found' });
+  const buf = req.body;
+  if (!Buffer.isBuffer(buf) || buf.length === 0) return res.status(400).json({ error: 'Choose a logo image to upload' });
+  const detected = detectFileType(buf);
+  if (!detected || detected.type !== 'image') return res.status(400).json({ error: 'Unsupported logo image type' });
+  if (buf.length > MAX_IMAGE_BYTES) return res.status(400).json({ error: 'Company logo exceeds the 8 MB limit' });
+  const declaredMime = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  if (declaredMime && declaredMime !== 'application/octet-stream' && declaredMime !== detected.mime) {
+    return res.status(400).json({ error: 'Logo content does not match its declared image type' });
+  }
+
+  const filename = `company-${crypto.randomBytes(12).toString('hex')}${detected.ext}`;
+  const filepath = path.join(store.UPLOAD_DIR, filename);
+  try {
+    if (!fs.existsSync(store.UPLOAD_DIR)) fs.mkdirSync(store.UPLOAD_DIR, { recursive: true });
+    fs.writeFileSync(filepath, buf, { flag: 'wx' });
+    const previousLogo = quiz.companyLogo;
+    quiz.companyLogo = `/uploads/${filename}`;
+    try { await store.save(); }
+    catch (error) {
+      quiz.companyLogo = previousLogo;
+      throw error;
+    }
+    removeUnusedCompanyLogo(previousLogo);
+    res.json({ ok: true, companyLogo: quiz.companyLogo });
+  } catch (error) {
+    try { fs.unlinkSync(filepath); } catch {}
+    console.error('[company logo] failed to save:', error.message);
+    res.status(500).json({ error: 'Could not save company logo' });
+  }
+});
+
+app.delete('/api/admin/quizzes/:id/company-logo', requireAdmin, async (req, res) => {
+  const quiz = db().quizzes.find(q => q.id === req.params.id);
+  if (!quiz) return res.status(404).json({ error: 'Quiz not found' });
+  const previousLogo = quiz.companyLogo;
+  quiz.companyLogo = '';
+  try { await store.save(); }
+  catch (error) {
+    quiz.companyLogo = previousLogo;
+    console.error('[company logo] failed to remove:', error.message);
+    return res.status(500).json({ error: 'Could not remove company logo' });
+  }
+  removeUnusedCompanyLogo(previousLogo);
   res.json({ ok: true });
 });
 
@@ -643,12 +1050,12 @@ app.get('/api/admin/data', requireAdmin, (req, res) => {
     questions: d.questions,
     adLib: d.adLib,
     adSlots: d.adSlots,
-    board: boardOut(),
+    board: boardOut(null, true),
     bank: QUESTIONS_BANK
   });
 });
 
-app.put('/api/admin/data', requireAdmin, (req, res) => {
+app.put('/api/admin/data', requireAdmin, async (req, res) => {
   const b = req.body || {};
   const d = db();
   const validAdIds = new Set(d.adLib.map(a => a.id));
@@ -705,10 +1112,9 @@ app.put('/api/admin/data', requireAdmin, (req, res) => {
     let qAdIds = [];
     if (Array.isArray(q.adIds)) {
       qAdIds = q.adIds.filter(id => typeof id === 'string' && (validSpecial.has(id) || validAdIds.has(id)));
-    } else if (typeof q.adId === 'string' && q.adId) {
-      if (validSpecial.has(q.adId) || validAdIds.has(q.adId)) {
-        qAdIds = [q.adId];
-      }
+    }
+    if (typeof q.adId === 'string' && (validSpecial.has(q.adId) || validAdIds.has(q.adId))) {
+      qAdIds[0] = q.adId;
     }
     const qAdId = qAdIds[0] || (typeof q.adId === 'string' && (validSpecial.has(q.adId) || validAdIds.has(q.adId)) ? q.adId : '');
 
@@ -743,19 +1149,28 @@ app.put('/api/admin/data', requireAdmin, (req, res) => {
     }
     if (validBank.length >= 1) {
       d.questions = validBank;
+      if (Array.isArray(d.quizzes)) {
+        const qMap = new Map(validBank.map(q => [q.id, q]));
+        for (const qz of d.quizzes) {
+          if (Array.isArray(qz.questions)) {
+            qz.questions = qz.questions.map(q => qMap.get(q.id) || q);
+          }
+        }
+      }
     }
   }
 
   // 4. Quizzes validation
   if (Array.isArray(b.quizzes)) {
     if (b.quizzes.length < 1) return res.status(400).json({ error: 'At least one quiz must exist' });
-    if (b.quizzes.length > 30) return res.status(400).json({ error: 'Maximum 30 quizzes allowed' });
-
     const newQuizzes = [];
+    const usedQuizIds = new Set();
     for (const qz of b.quizzes) {
       if (!qz || typeof qz !== 'object') continue;
       const title = str(qz.title, 60).trim() || 'Untitled quiz';
-      const qzId = String(qz.id || uid());
+      let qzId = String(qz.id || uid());
+      while (usedQuizIds.has(qzId)) qzId = uid();
+      usedQuizIds.add(qzId);
       const num = Math.max(1, Math.min(MAX_QUIZ_NUM, parseInt(qz.num) || 20));
       const questions = [];
       if (Array.isArray(qz.questions)) {
@@ -767,15 +1182,36 @@ app.put('/api/admin/data', requireAdmin, (req, res) => {
       }
       const available = !!qz.available && questions.length > 0;
       const skipped = Array.isArray(qz.skipped) ? qz.skipped.filter(s => typeof s === 'string').slice(0, 200) : [];
+      const priorQuiz = (d.quizzes || []).find(q => q.id === qzId);
+      const requestedSlug = String(priorQuiz?.slug || qz.slug || '').trim().toLowerCase();
+      const slug = requestedSlug && !store.RESERVED_SLUGS.has(requestedSlug)
+        ? requestedSlug
+        : store.makeUniqueSlug(title, qzId, [...(d.quizzes || []), ...newQuizzes]);
+      const companyName = typeof qz.companyName === 'string'
+        ? str(qz.companyName, 60).trim()
+        : str(priorQuiz?.companyName, 60).trim();
+      const logoInput = typeof qz.companyLogo === 'string' ? qz.companyLogo : priorQuiz?.companyLogo;
+      const companyLogo = companyLogoPath(logoInput);
+      const requestedAdSlots = qz.adSlots && typeof qz.adSlots === 'object' ? qz.adSlots : priorQuiz?.adSlots || {};
+      const normalizeQuizAdSlot = value => {
+        const slot = value === undefined ? 'inherit' : String(value);
+        return slot === 'inherit' || slot === 'none' || slot === 'rotate' || validAdIds.has(slot) ? slot : 'inherit';
+      };
 
       newQuizzes.push({
         id: qzId,
         title,
-        slug: store.makeUniqueSlug(title, qzId, b.quizzes),
+        slug,
         num,
         available,
         questions,
-        skipped
+        skipped,
+        companyName,
+        companyLogo,
+        adSlots: {
+          top: normalizeQuizAdSlot(requestedAdSlots.top),
+          bottom: normalizeQuizAdSlot(requestedAdSlots.bottom)
+        }
       });
     }
 
@@ -821,10 +1257,11 @@ app.put('/api/admin/data', requireAdmin, (req, res) => {
   d.settings = {
     owner: str(s.owner, 30).trim() || 'Friend',
     num: Math.max(1, Math.min(MAX_QUIZ_NUM, parseInt(s.num) || 20)),
-    adsOn: !!s.adsOn
+    adsOn: !!s.adsOn,
+    adsOnQuizList: s.adsOnQuizList === undefined ? true : !!s.adsOnQuizList
   };
 
-  store.save();
+  await store.save();
   res.json({
     ok: true,
     settings: d.settings,
@@ -832,11 +1269,12 @@ app.put('/api/admin/data', requireAdmin, (req, res) => {
     categories: d.categories,
     categoryOverrides: d.categoryOverrides,
     adLib: d.adLib,
-    adSlots: d.adSlots
+    adSlots: d.adSlots,
+    board: boardOut(null, true)
   });
 });
-app.delete('/api/admin/board/:id', requireAdmin, (req, res) => { const d = db(); d.board = d.board.filter(e => e.id !== req.params.id); store.save(); res.json({ ok: true }); });
-app.delete('/api/admin/board', requireAdmin, (req, res) => { db().board = []; store.save(); res.json({ ok: true }); });
+app.delete('/api/admin/board/:id', requireAdmin, async (req, res) => { const d = db(); d.board = d.board.filter(e => e.id !== req.params.id && e.submissionId !== req.params.id); await store.save(); res.json({ ok: true }); });
+app.delete('/api/admin/board', requireAdmin, async (req, res) => { db().board = []; await store.save(); res.json({ ok: true }); });
 
 app.get('/:slug', (req, res, next) => {
   const slug = String(req.params.slug || '').trim().toLowerCase();
@@ -870,5 +1308,13 @@ app.get('/:slug', (req, res, next) => {
 app.use('/api/admin', (req, res) => res.status(404).json({ error: 'Not found' }));
 app.use((err, req, res, next) => res.status(err.type === 'entity.too.large' ? 400 : (err.status || 500)).json({ error: err.type === 'entity.too.large' ? `File exceeds maximum allowed size of ${MAX_VIDEO_MB} MB` : 'Server error' }));
 
-db(); prepareSetup();
-app.listen(PORT, () => console.log(`Friend Quiz running at http://localhost:${PORT}   (admin: ${APP_URL}/admin/login)`));
+async function bootstrap() {
+  await store.init();
+  prepareSetup();
+  recoverPendingSubmissions();
+  if (require.main === module || process.env.LISTEN === 'true') {
+    app.listen(PORT, () => console.log(`Friend Quiz running at http://localhost:${PORT}   (admin: ${APP_URL}/admin/login)`));
+  }
+}
+if (require.main === module || process.env.LISTEN === 'true') bootstrap().catch(error => { console.error('[startup] Application initialization failed:', error.message); process.exit(1); });
+module.exports = { app };

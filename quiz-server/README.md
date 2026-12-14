@@ -16,9 +16,15 @@ quiz-server/
 ## Run
 1. Install Node.js (nodejs.org). Check: `node -v`
 2. In this folder: `npm install`
-3. (Optional) copy `.env.example` to `.env` and edit it.
-4. `npm start`
-5. Quiz: http://localhost:3000
+3. Optionally copy `.env.example` to `.env` and configure the app.
+4. Configure `friend_quiz` MySQL credentials in `.env` using `DATABASE_SETUP.md`.
+5. Run `npm run db:test`.
+6. Run `npm run db:preflight`, then `npm run db:migrate`.
+7. `npm start`
+8. Open the address configured by `APP_URL` (the sample `.env.example` uses http://localhost:3000).
+
+Quiz and admin data use MySQL after migration and cutover. Original `data.json` and `uploads/`
+are retained as backups. Uploaded media remains stored in `uploads/`.
 
 ## First admin
 The terminal prints a **setup code**. Open http://localhost:3000/admin/setup, enter the code and choose a
@@ -26,6 +32,9 @@ username, email and password. After that setup is closed. Log in later via the s
 on the first quiz screen (or /admin/login).
 
 Without SMTP settings, recovery emails are printed in the terminal (development only).
+
+## Participant details
+Participants enter a username and a 10-digit Indian mobile number before starting a quiz. The number may include the `+91` country code; it is normalized to `+91…`, validated, and not added to quiz results.
 
 ## Advertisements (v2)
 The app features a dynamic ad management system with automatic client-side screenshot optimization, drag-and-drop, clipboard pasting, streaming disk uploads, video playability testing, and dedicated per-question ad controls.
@@ -46,8 +55,9 @@ The app features a dynamic ad management system with automatic client-side scree
   - Video ads autoplay muted and loop seamlessly on mobile and desktop (`width: 100%`, max height 180px, `object-fit: cover`, no sideways scroll at 360 px).
   - Click-through links (`http://` or `https://` only) open securely in a new tab with `rel="noopener noreferrer sponsored"`.
 - **Storage & Backup:**
+  - Quiz settings, questions, admin accounts, and results are stored in the local `data.json` file.
   - Ad media files are stored on disk in the `uploads/` directory (or the path set in `UPLOAD_DIR`).
-  - `uploads/` is gitignored. On a live server (VPS, Docker, Render, Railway), mount `uploads/` to a persistent volume and include it in regular backups.
+  - `data.json` and `uploads/` are gitignored. On a live server (VPS, Docker, Render, Railway), mount both to persistent storage and include them in regular backups.
 
 ## Upgrading from the earlier "localhost admin" version
 Keep your `data.json`: questions, ads and scores are preserved. The old admin marker is ignored; create the admin through setup.

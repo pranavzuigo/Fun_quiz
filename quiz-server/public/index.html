@@ -11,25 +11,33 @@
 </head>
 <body class="player">
 <div id="player" class="wrap">
+  <div id="companyBrand" class="company-brand hidden" aria-label="Company branding">
+    <img id="companyBrandLogo" class="company-brand-logo hidden" alt="Company logo">
+    <span id="companyBrandName" class="company-brand-name"></span>
+  </div>
   <div class="ad" id="adTop"></div>
 
   <div id="sList" class="hidden">
     <div class="hero">
       <h1>Choose a Quiz</h1>
-      <p>How well do you know <span class="nm owner"></span>? Pick a quiz edition below:</p>
+      <p>Challenge Your Mind, Test Your Knowledge! Pick a quiz edition below:</p>
       <div id="quizListCards" class="quiz-select-list"></div>
-      <a id="adminLoginList" href="/admin/login" style="display:inline-block;margin-top:22px;font-size:11px;color:#9a9ab0;text-decoration:none;border-bottom:1px dotted #c5c5d6">Admin Login</a>
+      <a id="adminLoginList" class="admin-login-link" href="/admin/login">Admin Login</a>
     </div>
   </div>
 
   <div id="sStart">
     <div class="hero">
       <div id="quizSubtitle" class="quiz-sub-badge hidden"></div>
-      <h1>How well do you know <span class="nm owner"></span>?</h1>
+      <h1>Challenge Your Mind, Test Your Knowledge!</h1>
       <p><span id="nQ"></span> questions. One tap each. See where you rank on the Friendboard.</p>
-      <input class="name" id="pName" maxlength="20" placeholder="Enter your username" autocomplete="off">
-      <button class="cta" id="goBtn" disabled>Start Test</button>
-      <a id="adminLogin" href="/admin/login" style="display:inline-block;margin-top:22px;font-size:11px;color:#9a9ab0;text-decoration:none;border-bottom:1px dotted #c5c5d6">Admin Login</a>
+      <label class="player-field-label" for="pName">Username</label>
+      <input class="name" id="pName" maxlength="20" placeholder="Enter your username" autocomplete="nickname" aria-label="Username">
+      <label class="player-field-label" for="pPhone">Phone number</label>
+      <input class="name" id="pPhone" type="tel" inputmode="tel" autocomplete="tel" placeholder="9876543210 or +91 9876543210" aria-label="Indian mobile number, with or without the +91 country code">
+      <p class="phone-help">Enter a 10-digit Indian mobile number, with or without +91. Your number will be visible on the Friendboard beside your username and score.</p>
+      <button type="button" class="cta" id="goBtn" disabled>Start Quiz</button>
+      <a id="adminLogin" class="admin-login-link" href="/admin/login">Admin Login</a>
     </div>
   </div>
 
@@ -59,19 +67,17 @@
       <p id="rMsg"></p>
     </div>
     <div class="board">
-      <div class="h"><h3>Who Knows <span class="owner"></span> Best?</h3><span id="bCount"></span></div>
+      <div class="h"><span id="bCount"></span></div>
       <div id="bList"></div>
     </div>
   </div>
 
-  <div class="note" id="foot">Your score and name appear on their Friendboard - ranked against everyone else who took the quiz.</div>
+  <div class="note" id="foot">Your username, contact number, and score appear on the Friendboard, ranked against everyone else who took the quiz.</div>
   <div class="adlabel">ADVERTISEMENT</div>
   <div class="ad" id="adBottom"></div>
   <div class="zuigo-credit">
     <span>Design &amp; Developed by ZuiGO</span>
-    <div class="zuigo-logo-circle">
-      <img src="/zuigo-logo.png" alt="ZuiGO Logo" class="zuigo-logo">
-    </div>
+    <img src="/zuigo-footer-logo.png" alt="ZuiGO Logo" class="zuigo-footer-logo">
   </div>
 </div>
 <div id="exitModal" class="modal-overlay hidden">

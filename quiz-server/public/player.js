@@ -113,8 +113,8 @@ function updateAds(screen, qIndex = 0) {
     };
   });
 
-  const showTop = !hideTop && (topAd !== null || (screen !== 'quiz' && Q.adSlots.top !== ''));
-  const showBot = !hideBottom && (bottomAd !== null || (screen !== 'quiz' && Q.adSlots.bottom !== ''));
+  const showTop = !hideTop && (topAd !== null || (screen !== 'quiz' && Q.adSlots.top !== '' && Q.adSlots.top !== 'none'));
+  const showBot = !hideBottom && (bottomAd !== null || (screen !== 'quiz' && Q.adSlots.bottom !== '' && Q.adSlots.bottom !== 'none'));
   topEl.classList.toggle('hidden', hideTop || (!showTop && !topAd));
   botEl.classList.toggle('hidden', hideBottom || (!showBot && !bottomAd));
   $('.adlabel').classList.toggle('hidden', hideBottom || (!showBot && !bottomAd));
@@ -123,7 +123,11 @@ function updateAds(screen, qIndex = 0) {
 async function init() {
   const path = window.location.pathname.replace(/^\/+|\/+$/g, '');
   if (path && !['admin', 'index.html', 'auth'].includes(path)) {
-    currentSlug = path;
+    try {
+      currentSlug = decodeURIComponent(path).trim().toLowerCase();
+    } catch {
+      currentSlug = path.trim().toLowerCase();
+    }
   }
 
   try {
@@ -154,7 +158,7 @@ async function init() {
           <div style="font-size:42px;margin-bottom:12px">😴</div>
           <h1>No Quiz Available</h1>
           <p>There are no quizzes available to play right now. Check back later!</p>
-          <a id="adminLogin" href="/admin/login" style="display:inline-block;margin-top:22px;font-size:11px;color:#9a9ab0;text-decoration:none;border-bottom:1px dotted #c5c5d6">Admin Login</a>
+          <a id="adminLogin" class="admin-login-link" href="/admin/login">Admin Login</a>
         </div>
       `;
       show('sStart');
@@ -163,6 +167,11 @@ async function init() {
 }
 
 function renderQuizList(data) {
+  Q = data;
+  Q.adLib = Array.isArray(Q.adLib) ? Q.adLib : [];
+  Q.adSlots = Q.adSlots || { top: '', bottom: '' };
+  rotOffset = Math.floor(Math.random() * (Q.adLib.length || 1));
+  updateAds('start');
   $$('.owner').forEach(e => e.textContent = data.owner);
   document.title = `Quizzes - ${data.owner}`;
   const container = $('#quizListCards');
@@ -199,6 +208,15 @@ function setupQuizStart() {
   Q.adSlots = Q.adSlots || { top: '', bottom: '' };
   rotOffset = Math.floor(Math.random() * (Q.adLib.length || 1));
   $$('.owner').forEach(e => e.textContent = Q.owner);
+  const companyBrand = $('#companyBrand');
+  const companyBrandLogo = $('#companyBrandLogo');
+  const companyName = String(Q.companyName || '').trim();
+  const companyLogo = typeof Q.companyLogo === 'string' ? Q.companyLogo : '';
+  $('#companyBrandName').textContent = companyName;
+  companyBrandLogo.classList.toggle('hidden', !companyLogo);
+  if (companyLogo) companyBrandLogo.src = companyLogo;
+  companyBrand.classList.toggle('hidden', !companyName && !companyLogo);
+  document.body.classList.toggle('has-company-brand', !!(companyName || companyLogo));
 
   if (Q.title) {
     document.title = `${Q.title} - How well do you know ${Q.owner}?`;
@@ -216,15 +234,32 @@ function setupQuizStart() {
   show('sStart');
 }
 
-$('#pName').oninput = () => $('#goBtn').disabled = !$('#pName').value.trim();
-$('#pName').onkeydown = e => { if (e.key === 'Enter' && !$('#goBtn').disabled) $('#goBtn').click(); };
+const normalizePhone = value => {
+  const raw = String(value || '').replace(/[\s()-]/g, '');
+  const digits = raw.replace(/^\+/, '');
+  if (/^\+?91[6-9]\d{9}$/.test(raw)) return `+${digits}`;
+  if (/^[6-9]\d{9}$/.test(raw)) return `+91${raw}`;
+  return raw;
+};
+const validPhone = value => /^\+91[6-9]\d{9}$/.test(normalizePhone(value));
+function updateStartButton() {
+  const nameOk = !!$('#pName').value.trim();
+  $('#goBtn').disabled = !nameOk || !validPhone($('#pPhone').value);
+}
+$('#pName').oninput = updateStartButton;
+$('#pPhone').oninput = updateStartButton;
+$('#pName').onkeydown = $('#pPhone').onkeydown = event => {
+  if (event.key === 'Enter' && !$('#goBtn').disabled) $('#goBtn').click();
+};
 $('#goBtn').onclick = async () => {
+  if ($('#goBtn').disabled) return;
   try {
     const res = await api('/api/start', {
       name: $('#pName').value.trim(),
-      slug: currentSlug || (Q ? Q.slug : '')
+      quizId: Q && Q.quizId,
+      phone: normalizePhone($('#pPhone').value)
     });
-    R = { playId: res.playId, i: 0, score: 0, name: $('#pName').value.trim(), lock: false };
+    R = { playId: res.playId, submissionId: res.submissionId, quizId: res.quizId, i: 0, score: 0, name: $('#pName').value.trim(), lock: false };
     if (Array.isArray(res.questions) && res.questions.length) {
       Q.questions = res.questions;
     }
@@ -361,12 +396,45 @@ function burstConfetti(card) {
   setTimeout(() => container.remove(), 700);
 }
 async function finish() {
-  show('sCount');
-  const [res] = await Promise.all([api('/api/finish', { playId: R.playId }), new Promise(r => setTimeout(r, 1600))]);
+  if (!R || R.submitting) return;
+  const submitStartedAt = Date.now();
+  R.submitting = true;
+  if (!R.savePending) show('sCount');
+  let res = null;
+  const delays = [0, 500, 1000, 2000, 4000];
+  for (let attempt = 0; attempt < delays.length; attempt++) {
+    if (delays[attempt]) await new Promise(resolve => setTimeout(resolve, delays[attempt]));
+    try {
+      res = await api('/api/finish', { playId: R.playId, submissionId: R.submissionId, quizId: R.quizId });
+      if (!res.saved || res.submissionId !== R.submissionId || res.quizId !== R.quizId) {
+        throw new Error('Server has not confirmed this result yet');
+      }
+      break;
+    } catch (error) {
+      console.warn('Automatic quiz result save will retry:', error.message);
+    }
+  }
+  if (!res || !res.saved) {
+    R.submitting = false;
+    R.savePending = true;
+    show('sRes');
+    $('#rTitle').textContent = 'Saving your result';
+    $('#rMsg').textContent = "We're having trouble saving your result. Please wait while we try again.";
+    $('#rN').textContent = '';
+    $('#rT').textContent = '';
+    $('#bCount').textContent = '';
+    $('#bList').textContent = '';
+    setTimeout(() => { if (R && R.savePending) finish(); }, 5000);
+    return;
+  }
+  R.savePending = false;
+  const remainingDisplayDelay = Math.max(0, 1600 - (Date.now() - submitStartedAt));
+  if (remainingDisplayDelay) await new Promise(resolve => setTimeout(resolve, remainingDisplayDelay));
+  R.submitting = false;
   $('#rN').textContent = res.score; $('#rT').textContent = res.total;
   $('#rTitle').textContent = `You scored ${res.score}/${res.total}!`;
   const p = res.score / res.total;
-  $('#rMsg').textContent = p >= .8 ? `Wow ${R.name}, you really know ${Q.owner}!` : p >= .5 ? `Nice, ${R.name}! You know ${Q.owner} well.` : `Good try, ${R.name}! Time to catch up with ${Q.owner}.`;
+  $('#rMsg').textContent = p >= .8 ? 'Excellent work! Keep it up!' : p >= .5 ? 'Nice try! Keep it up!' : 'Good effort! Keep practicing!';
   updateAds('res');
   show('sRes');
   const COL = ['#fde08a', '#7dd3f5', '#f9b4c8', '#b6e8b0', '#d4c2f7', '#ffc9a3'];
