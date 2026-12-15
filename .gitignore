@@ -2,3 +2,11 @@
 .env
 .env.*
 !.env.example
+database-backups/
+# Private data and backups
+migration_reports/
+quiz-server-mysql-backup-*/
+quiz-server-pre-postgresql-backup/
+quiz-server.zip
+run-restore-test-app.ps1
+quiz-server/scripts/test-data.json

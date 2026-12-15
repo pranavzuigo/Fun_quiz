@@ -16,6 +16,12 @@
 .msg{font-size:13px;min-height:22px;margin-top:10px}
 .err{color:#c2185b}.okm{color:#1f9d55}
 .who{background:var(--soft);border-radius:10px;padding:12px;margin:12px 0;font-size:14px}
+.box #go{position:relative;z-index:1;pointer-events:auto;min-height:48px;touch-action:manipulation}
+.box #go:focus-visible{outline:3px solid rgba(179,0,45,.3);outline-offset:3px}
+body.admin-login{position:relative;isolation:isolate;display:grid;place-items:center;min-height:100vh;min-height:100svh;padding:24px;background:#f7fbfc}
+body.admin-login::before{content:"";position:fixed;inset:-10px;z-index:-1;background:url('/admin-login-background.png') center/cover no-repeat;filter:blur(4px);opacity:.34;transform:scale(1.02)}
+.admin-login .box{width:min(100%,420px);margin:0;padding:30px 28px 22px;border:1px solid rgba(255,255,255,.8);border-radius:20px;background:rgba(255,255,255,.9);box-shadow:0 18px 55px rgba(35,55,75,.14);backdrop-filter:blur(8px)}
+@media(max-width:480px){.admin-login .box{padding:26px 20px 20px}}
 </style>
 </head>
 <body>
@@ -25,19 +31,17 @@
   <div id="who" class="who hidden"></div>
   <div id="fields"></div>
   <div class="msg" id="msg"></div>
-  <button class="cta" id="go" style="margin-top:4px"></button>
+  <button type="button" class="cta" id="go" style="margin-top:4px"></button>
   <button class="cta ghost hidden" id="alt"></button>
   <div id="links"></div>
   <div class="zuigo-credit" style="margin-top:28px">
     <span>Design &amp; Developed by ZuiGO</span>
-    <div class="zuigo-logo-circle">
-      <img src="/zuigo-logo.png" alt="ZuiGO Logo" class="zuigo-logo">
-    </div>
   </div>
 </div>
 <script>
 const $ = s => document.querySelector(s);
 const mode = location.pathname.replace('/admin/', '');            // login | setup | forgot | recover | confirm-email
+if (mode === 'login' || mode === '') document.body.classList.add('admin-login');
 const token = new URLSearchParams(location.search).get('token') || '';
 if (token) history.replaceState(null, '', location.pathname);   // remove the token from the address bar
 const field = (id, type, ph, ac) => `<input class="name" id="${id}" type="${type}" placeholder="${ph}" autocomplete="${ac || 'off'}">`;
@@ -56,7 +60,21 @@ const views = {
     $('#go').textContent = 'Login';
     $('#links').innerHTML = '<a class="lnk" href="/admin/forgot">Forgot username or password?</a><br>' + back;
     call('/api/admin/setup-status').then(s => { if (s.needed) $('#links').insertAdjacentHTML('afterbegin', '<a class="lnk" href="/admin/setup">First time? Set up the admin account</a><br>'); });
-    const run = async () => { say(''); try { await call('/api/admin/login', 'POST', { identifier: $('#id').value, password: $('#pw').value }); location.href = '/admin'; } catch (e) { say(e.message); } };
+    const run = async () => {
+      const button = $('#go');
+      if (button.disabled) return;
+      button.disabled = true;
+      button.textContent = 'Signing in…';
+      say('');
+      try {
+        await call('/api/admin/login', 'POST', { identifier: $('#id').value, password: $('#pw').value });
+        location.assign('/admin');
+      } catch (e) {
+        say(e.message);
+        button.disabled = false;
+        button.textContent = 'Login';
+      }
+    };
     $('#go').onclick = run; enter(run);
   },
   async setup() {

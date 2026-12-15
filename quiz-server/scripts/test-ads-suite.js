@@ -4,10 +4,12 @@ const path = require('path');
 const crypto = require('crypto');
 
 // Set test environment
+process.env.NODE_ENV = 'test'; // Use isolated temporary data and upload paths.
+process.env.LISTEN = 'true';
 const TEST_PORT = 3199;
 process.env.PORT = String(TEST_PORT);
-process.env.DATA_FILE = path.join(__dirname, 'test-data.json');
-process.env.UPLOAD_DIR = path.join(__dirname, 'test-uploads');
+process.env.DATA_FILE = path.join(__dirname, '.tmp-ads-suite-data.json');
+process.env.UPLOAD_DIR = path.join(__dirname, '.tmp-ads-suite-uploads');
 process.env.ADMIN_SETUP_CODE = 'testsetupcode123';
 process.env.COOKIE_SECURE = 'false';
 process.env.MAX_VIDEO_MB = '25';
@@ -33,11 +35,13 @@ testDb.admins = [{
   status: 'active',
   createdAt: new Date().toISOString()
 }];
-testDb.questions = [
-  { id: 'q1', text: 'Q1', img: '', correct: 0, opts: [{ t: 'A', img: '' }, { t: 'B', img: '' }], adId: '' },
-  { id: 'q2', text: 'Q2', img: '', correct: 1, opts: [{ t: 'A', img: '' }, { t: 'B', img: '' }], adId: '' },
-  { id: 'q3', text: 'Q3', img: '', correct: 0, opts: [{ t: 'A', img: '' }, { t: 'B', img: '' }], adId: '' }
+const testQuestions = [
+  { id: 'a111111111', bankId: '', categoryId: 'cat_friends', category: 'Friends', text: 'Q1', img: '', correct: 0, opts: [{ t: 'A', img: '' }, { t: 'B', img: '' }], adId: '' },
+  { id: 'a222222222', bankId: '', categoryId: 'cat_friends', category: 'Friends', text: 'Q2', img: '', correct: 1, opts: [{ t: 'A', img: '' }, { t: 'B', img: '' }], adId: '' },
+  { id: 'a333333333', bankId: '', categoryId: 'cat_friends', category: 'Friends', text: 'Q3', img: '', correct: 0, opts: [{ t: 'A', img: '' }, { t: 'B', img: '' }], adId: '' }
 ];
+testDb.questions = testQuestions;
+testDb.quizzes = [{ id:'testquiz', title:'Test quiz', slug:'test-quiz', num:3, available:true, questions:testQuestions.map(q=>({...q})), skipped:[], companyName:'', companyLogo:'', adSlots:{top:'inherit',bottom:'inherit'} }];
 store.save();
 
 // Now require server to start listening
@@ -242,9 +246,10 @@ async function runTests() {
   // 8. PUT /api/admin/data: saving slots, names, links, per-question adId with 'none'
   const testData = (await req('GET', '/api/admin/data', adminHeaders)).json;
   testData.adSlots = { top: uploadedAds[0].id, bottom: 'rotate' };
-  testData.questions[0].adId = uploadedAds[6].id; // MP4 video ad on question 1
-  testData.questions[1].adId = 'none';            // No ad on question 2
-  testData.questions[2].adId = 'rotate';          // Rotate on question 3
+  testData.questions.find(q => q.id === 'a111111111').adId = uploadedAds[6].id; // MP4 video ad on question 1
+  testData.questions.find(q => q.id === 'a222222222').adId = 'none';            // No ad on question 2
+  testData.questions.find(q => q.id === 'a333333333').adId = 'rotate';          // Rotate on question 3
+  testData.quizzes[0].questions = ['a111111111','a222222222','a333333333'].map(id => testData.questions.find(q => q.id === id));
   testData.adLib[0].name = 'Renamed Banner';
   testData.adLib[0].link = 'https://example.com/promo';
   testData.adLib[1].link = 'javascript:alert("hacked")'; // dangerous link, should be dropped
@@ -256,9 +261,9 @@ async function runTests() {
   const refreshed = (await req('GET', '/api/admin/data', adminHeaders)).json;
   assert(refreshed.adSlots.top === uploadedAds[0].id, 'Top slot saved ad ID');
   assert(refreshed.adSlots.bottom === 'rotate', 'Bottom slot saved rotate');
-  assert(refreshed.questions[0].adId === uploadedAds[6].id, 'Question 1 saved video ad ID');
-  assert(refreshed.questions[1].adId === 'none', 'Question 2 saved "none" (No ad)');
-  assert(refreshed.questions[2].adId === 'rotate', 'Question 3 saved rotate');
+  assert(refreshed.questions.find(q => q.id === 'a111111111').adId === uploadedAds[6].id, 'Question 1 saved video ad ID');
+  assert(refreshed.questions.find(q => q.id === 'a222222222').adId === 'none', 'Question 2 saved "none" (No ad)');
+  assert(refreshed.questions.find(q => q.id === 'a333333333').adId === 'rotate', 'Question 3 saved rotate');
   assert(refreshed.adLib[0].name === 'Renamed Banner', 'Ad name updated');
   assert(refreshed.adLib[0].link === 'https://example.com/promo', 'Valid click-through link saved');
   assert(refreshed.adLib[1].link === '', 'Dangerous javascript: link was sanitized to empty string');
@@ -273,7 +278,7 @@ async function runTests() {
   assert(publicQuiz.admins === undefined && publicQuiz.tokens === undefined, 'No admin credentials leaked in public quiz');
 
   // 10. Player End-to-end quiz flow test
-  const startRes = (await req('POST', '/api/start', {}, { name: 'PlayerOne' })).json;
+  const startRes = (await req('POST', '/api/start', {}, { name: 'PlayerOne', phone: '9876543210', quizId: publicQuiz.quizId })).json;
   assert(startRes.playId, 'Player started quiz and received playId');
 
   const quizQids = publicQuiz.questions.map(q => q.id);
@@ -295,7 +300,7 @@ async function runTests() {
   assert(a3.correctIndex === q2Correct, 'Question 3 answered');
 
   // Finish quiz
-  const finishRes = (await req('POST', '/api/finish', {}, { playId: startRes.playId })).json;
+  const finishRes = (await req('POST', '/api/finish', {}, { playId: startRes.playId, quizId: publicQuiz.quizId, submissionId: startRes.submissionId })).json;
   assert(finishRes.score === 2 && finishRes.total === 3, 'Quiz finished with correct score 2/3');
   assert(finishRes.board.some(b => b.n === 'PlayerOne'), 'Player appeared on Friendboard');
 
@@ -322,18 +327,22 @@ async function runTests() {
 
   // 13. Multiple ads per question and "Default bottom banner"
   testData.settings.adsOn = true;
-  testData.questions[0].adIds = [uploadedAds[1].id, uploadedAds[2].id]; // 2 ads on Q1!
-  testData.questions[1].adIds = ['default_bottom', 'default_top'];       // Default bottom banner on Q2!
-  testData.questions[2].adIds = ['default_top', uploadedAds[3].id];      // Top default + specific bottom ad
+  testData.questions.find(q => q.id === 'a111111111').adIds = [uploadedAds[1].id, uploadedAds[2].id]; // 2 ads on Q1!
+  testData.questions.find(q => q.id === 'a222222222').adIds = ['default_bottom', 'default_top'];       // Default bottom banner on Q2!
+  testData.questions.find(q => q.id === 'a333333333').adIds = ['default_top', uploadedAds[3].id];      // Top default + specific bottom ad
+  testData.questions.find(q => q.id === 'a111111111').adId = uploadedAds[1].id;
+  testData.questions.find(q => q.id === 'a222222222').adId = 'default_bottom';
+  testData.questions.find(q => q.id === 'a333333333').adId = 'default_top';
+  testData.quizzes[0].questions = ['a111111111','a222222222','a333333333'].map(id => testData.questions.find(q => q.id === id));
   const multiSave = await req('PUT', '/api/admin/data', adminHeaders, testData);
   assert(multiSave.status === 200, 'Saved multiple ads per question');
 
   const multiData = (await req('GET', '/api/admin/data', adminHeaders)).json;
-  assert(Array.isArray(multiData.questions[0].adIds) && multiData.questions[0].adIds.length === 2, 'Question 0 has 2 adIds');
-  assert(multiData.questions[0].adIds[0] === uploadedAds[1].id, 'Question 0 top ad is ad 1');
-  assert(multiData.questions[0].adIds[1] === uploadedAds[2].id, 'Question 0 bottom ad is ad 2');
-  assert(multiData.questions[1].adIds[0] === 'default_bottom', 'Question 1 has default_bottom banner');
-  assert(multiData.questions[1].adIds[1] === 'default_top', 'Question 1 has default_top banner');
+  assert(Array.isArray(multiData.questions.find(q => q.id === 'a111111111').adIds) && multiData.questions.find(q => q.id === 'a111111111').adIds.length === 2, 'Question 1 has 2 adIds');
+  assert(multiData.questions.find(q => q.id === 'a111111111').adIds[0] === uploadedAds[1].id, 'Question 1 top ad is ad 1');
+  assert(multiData.questions.find(q => q.id === 'a111111111').adIds[1] === uploadedAds[2].id, 'Question 1 bottom ad is ad 2');
+  assert(multiData.questions.find(q => q.id === 'a222222222').adIds[0] === 'default_bottom', 'Question 2 has default_bottom banner');
+  assert(multiData.questions.find(q => q.id === 'a222222222').adIds[1] === 'default_top', 'Question 2 has default_top banner');
 
   const multiQuiz = (await req('GET', '/api/quiz')).json;
   assert(Array.isArray(multiQuiz.questions[0].adIds) && multiQuiz.questions[0].adIds.length === 2, 'Public quiz delivers multiple adIds for question');

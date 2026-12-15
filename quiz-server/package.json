@@ -6,12 +6,20 @@
   "scripts": {
     "start": "node server.js",
     "test": "node scripts/test-ads-suite.js",
+    "db:test": "node scripts/test-mysql.js",
+    "db:backup": "node scripts/backup-all.js",
+    "db:verify-backup": "node scripts/verify-mysql-backup.js",
+    "db:restore-test": "node scripts/restore-test.js",
+    "db:inspect-restore-test": "node scripts/inspect-restore-test.js",
+    "db:preflight": "node scripts/migrate-json-to-mysql.js --preflight",
+    "db:migrate": "node scripts/migrate-json-to-mysql.js",
     "admin-emails": "node scripts/list-admin-emails.js",
     "support-recovery": "node scripts/support-recovery.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
     "express": "^4.21.2",
+    "mysql2": "^3.26.6",
     "nodemailer": "^6.9.16"
   }
 }
