@@ -150,10 +150,23 @@ body.player {
   --g1: #fff1f5;
   --g2: #ece6ff;
   --acc: #b3002d;
+  position: relative;
+  isolation: isolate;
   min-height: 100vh;
   background: linear-gradient(135deg, var(--g1), var(--g2));
   background-attachment: fixed;
   transition: --g1 0.7s ease, --g2 0.7s ease, --acc 0.7s ease, background 0.7s ease;
+}
+body.player::before {
+  content: "";
+  position: fixed;
+  inset: -10px;
+  z-index: -1;
+  background: url('/quiz-background.png') center / cover no-repeat;
+  filter: blur(9px);
+  opacity: 0.22;
+  transform: scale(1.02);
+  pointer-events: none;
 }
 
 /* Category Palettes */
