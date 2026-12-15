@@ -18,6 +18,10 @@
 .who{background:var(--soft);border-radius:10px;padding:12px;margin:12px 0;font-size:14px}
 .box #go{position:relative;z-index:1;pointer-events:auto;min-height:48px;touch-action:manipulation}
 .box #go:focus-visible{outline:3px solid rgba(179,0,45,.3);outline-offset:3px}
+body.admin-login{position:relative;isolation:isolate;display:grid;place-items:center;min-height:100vh;min-height:100svh;padding:24px;background:#f7fbfc}
+body.admin-login::before{content:"";position:fixed;inset:-10px;z-index:-1;background:url('/admin-login-background.png') center/cover no-repeat;filter:blur(4px);opacity:.34;transform:scale(1.02)}
+.admin-login .box{width:min(100%,420px);margin:0;padding:30px 28px 22px;border:1px solid rgba(255,255,255,.8);border-radius:20px;background:rgba(255,255,255,.9);box-shadow:0 18px 55px rgba(35,55,75,.14);backdrop-filter:blur(8px)}
+@media(max-width:480px){.admin-login .box{padding:26px 20px 20px}}
 </style>
 </head>
 <body>
@@ -32,14 +36,12 @@
   <div id="links"></div>
   <div class="zuigo-credit" style="margin-top:28px">
     <span>Design &amp; Developed by ZuiGO</span>
-    <div class="zuigo-logo-circle">
-      <img src="/zuigo-logo.png" alt="ZuiGO Logo" class="zuigo-logo">
-    </div>
   </div>
 </div>
 <script>
 const $ = s => document.querySelector(s);
 const mode = location.pathname.replace('/admin/', '');            // login | setup | forgot | recover | confirm-email
+if (mode === 'login' || mode === '') document.body.classList.add('admin-login');
 const token = new URLSearchParams(location.search).get('token') || '';
 if (token) history.replaceState(null, '', location.pathname);   // remove the token from the address bar
 const field = (id, type, ph, ac) => `<input class="name" id="${id}" type="${type}" placeholder="${ph}" autocomplete="${ac || 'off'}">`;
